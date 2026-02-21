@@ -1,20 +1,23 @@
--- Create analysis tables (Developer B domain)
-
-CREATE TABLE IF NOT EXISTS analyses (
-    id BIGSERIAL PRIMARY KEY,
+CREATE TABLE pull_requests (
+    pr_id BIGINT PRIMARY KEY,
     repository_id BIGINT NOT NULL,
-    type VARCHAR(100) NOT NULL,
-    result TEXT,
-    status VARCHAR(50) NOT NULL,
-    started_at TIMESTAMP,
-    completed_at TIMESTAMP,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT fk_analyses_repository FOREIGN KEY (repository_id)
-        REFERENCES repositories(id) ON DELETE CASCADE
+    title VARCHAR(255),
+    body TEXT,
+    state VARCHAR(50),
+    created_at TIMESTAMP WITH TIME ZONE,
+    merged_at TIMESTAMP WITH TIME ZONE
 );
 
--- Create indexes for better query performance
-CREATE INDEX idx_analyses_repository_id ON analyses(repository_id);
-CREATE INDEX idx_analyses_status ON analyses(status);
-CREATE INDEX idx_analyses_type ON analyses(type);
-CREATE INDEX idx_analyses_created_at ON analyses(created_at);
+CREATE TABLE issues (
+    issue_id BIGINT PRIMARY KEY,
+    repository_id BIGINT NOT NULL,
+    title VARCHAR(255),
+    body TEXT,
+    state VARCHAR(50),
+    created_at TIMESTAMP WITH TIME ZONE
+);
+
+
+-- Create indices to speed up queries when filtering by repository
+CREATE INDEX idx_pr_repository_id ON pull_requests(repository_id);
+CREATE INDEX idx_issue_repository_id ON issues(repository_id);
