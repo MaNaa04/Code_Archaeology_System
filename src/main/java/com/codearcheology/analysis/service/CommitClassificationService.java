@@ -1,10 +1,15 @@
 package com.codearcheology.analysis.service;
 
 import com.codearcheology.analysis.entity.CommitType;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.cache.annotation.Cacheable;
+import org.springframework.stereotype.Service;
 
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+@Service
+@Slf4j
 public class CommitClassificationService {
 
     // Matches standard conventional commits e.g., "feat(auth): added login" or "fix: resolved crash"
@@ -15,7 +20,11 @@ public class CommitClassificationService {
     /**
      * Categorizes a raw commit message into a distinct CommitType.
      */
+    @Cacheable(value = "commitClassifications", key = "#commitMessage")
     public CommitType classifyCommit(String commitMessage) {
+
+        log.info("CACHE MISS: Executing heavy classification logic for: '{}'", commitMessage);
+        
         if (commitMessage == null || commitMessage.trim().isEmpty()) {
             return CommitType.UNKNOWN;
         }

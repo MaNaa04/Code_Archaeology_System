@@ -1,69 +1,79 @@
 package com.codearcheology.analysis.controller;
 
+import com.codearcheology.analysis.dto.GitHubIssueDto;
+import com.codearcheology.analysis.dto.GitHubPullRequestDto;
 import com.codearcheology.analysis.entity.CommitType;
+import com.codearcheology.analysis.service.CommitClassificationService;
+import com.codearcheology.analysis.service.GitHubApiClient;
 import io.swagger.v3.oas.annotations.Operation;
-import org.apache.coyote.Response;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.http.ResponseEntity;
+import io.swagger.v3.oas.annotations.tags.Tag;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.bind.annotation.*;
+import reactor.core.publisher.Flux;
 
-/**
- * Controller for analysis-related operations (Developer B domain)
- */
+import java.util.Map;
+
 @RestController
 @RequestMapping("/api/v1/analysis")
+@RequiredArgsConstructor
+@Slf4j
+@Tag(name = "Analysis & Intelligence API", description = "Endpoints for enriched repository data, commit classifications, and AI insights")
 public class AnalysisController {
-    private static final Logger log = LoggerFactory.getLogger(AnalysisController.class);
-    // Analysis endpoints will be added here
 
-        @GetMapping("/repo/{repoID}/commits/classified")
-        @Operation(summary = "Get Classified Commits", description = "Returns commits for a specific repository, optionally filtered by classification type (e.g., BUGFIX, FEATURE).")
-        public ResponseEntity<String> getClassifiedCommits(
-                @PathVariable  long repoID,
-                @RequestParam(required=false)CommitType type  )
-        {
-            log.info("Fetching classified commits for repo :{ } , type:{} " , repoID , type);
-            // TODO: Wire up service to fetch from DB
-            return ResponseEntity.ok("Endpoint ready: Will return commits for repo " + repoID + " filtered by " + type);
-        }
-
-
-    @GetMapping("/repo/{repoId}/issues/linked")
-    @Operation(summary = "Get Linked Issues", description = "Returns GitHub issues alongside the specific commits that resolved them.")
-    public ResponseEntity<String> getLinkedIssues(@PathVariable Long repoId) {
-
-        log.info("Fetching linked issues for repo: {}", repoId);
-        // TODO: Wire up service
-        return ResponseEntity.ok("Endpoint ready: Will return linked issues for repo " + repoId);
-    }
-
+    private final GitHubApiClient gitHubApiClient;
+    private final CommitClassificationService classificationService;
 
     @GetMapping("/repo/{repoId}/prs/timeline")
-    @Operation(summary = "Get PR Timeline", description = "Returns a chronological timeline of Pull Requests and their merge states.")
-    public ResponseEntity<String> getPrTimeline(@PathVariable Long repoId) {
+    @Operation(summary = "Get PR Timeline", description = "Returns live PRs from GitHub to verify the WebClient pipeline.")
+    public Flux<GitHubPullRequestDto> getPrTimeline(
+            @PathVariable Long repoId,
+            @RequestParam String owner,
+            @RequestParam String repoName) {
 
-        log.info("Fetching PR timeline for repo: {}", repoId);
-        // TODO: Wire up service
-        return ResponseEntity.ok("Endpoint ready: Will return PR timeline for repo " + repoId);
+        log.info("Fetching live PRs via WebClient for {}/{}", owner, repoName);
+        return gitHubApiClient.fetchPullRequestsForRepo(owner, repoName);
     }
 
+    @GetMapping("/repo/{repoId}/issues/linked")
+    @Operation(summary = "Get Linked Issues", description = "Returns live Issues from GitHub to verify data mapping and filtering.")
+    public Flux<GitHubIssueDto> getLinkedIssues(
+            @PathVariable Long repoId,
+            @RequestParam String owner,
+            @RequestParam String repoName) {
+
+        log.info("Fetching live Issues via WebClient for {}/{}", owner, repoName);
+        return gitHubApiClient.fetchIssuesForRepo(owner, repoName);
+    }
+
+    @GetMapping("/commits/classify/test")
+    @Operation(summary = "Test Commit Classification", description = "Pass a raw commit message to see how the heuristic engine categorizes it in real-time.")
+    public Map<String, Object> testClassification(@RequestParam String commitMessage) {
+
+        CommitType type = classificationService.classifyCommit(commitMessage);
+        return Map.of(
+                "message", commitMessage,
+                "classification", type
+        );
+    }
+
+    // --- PENDING DEVELOPER A INTEGRATION ENDPOINTS ---
+
+    @GetMapping("/repo/{repoId}/commits/classified")
+    @Operation(summary = "Get Classified Commits", description = "Pending Developer A DB sync: Waiting for core Commits table.")
+    public String getClassifiedCommits(@PathVariable Long repoId, @RequestParam(required = false) CommitType type) {
+        return "Pending: Waiting for Developer A's Commit entity to map the database foreign keys.";
+    }
 
     @GetMapping("/commits/{commitHash}/context")
-    @Operation(summary = "Get Commit Context", description = "Returns a single commit along with its linked PR, Issue, and heuristic classification.")
-    public ResponseEntity<String> getCommitContext(@PathVariable String commitHash) {
-
-        log.info("Fetching context for commit: {}", commitHash);
-        // TODO: Wire up service
-        return ResponseEntity.ok("Endpoint ready: Will return full context for commit " + commitHash);
+    @Operation(summary = "Get Commit Context", description = "Pending Developer A DB sync: Waiting for core Commits table.")
+    public String getCommitContext(@PathVariable String commitHash) {
+        return "Pending: Waiting for Developer A's Commit entity.";
     }
 
     @GetMapping("/repo/{repoId}/hotspots")
-    @Operation(summary = "Get Code Hotspots", description = "Placeholder for Phase 3: Returns heavily modified or highly complex files.")
-    public ResponseEntity<String> getHotspots(@PathVariable Long repoId) {
-
-        log.info("Fetching hotspots for repo: {}", repoId);
-        // TODO: Implement AI hotspot detection service call later
-        return ResponseEntity.ok("Endpoint ready: Will return hotspots for repo " + repoId);
+    @Operation(summary = "Get Code Hotspots", description = "Placeholder for Phase 3.")
+    public String getHotspots(@PathVariable Long repoId) {
+        return "Phase 3 feature.";
     }
 }
