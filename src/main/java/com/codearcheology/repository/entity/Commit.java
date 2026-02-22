@@ -1,5 +1,6 @@
 package com.codearcheology.repository.entity;
 
+import com.codearcheology.analysis.enums.CommitType;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
@@ -51,8 +52,9 @@ public class Commit {
     @Column(name = "branch_name")
     private String branchName;
 
-    @Column(name = "commit_type")
-    private String commitType;
+    @Enumerated(EnumType.STRING)
+    @Column(name = "classification", nullable = false)
+    private CommitType classification;
 
     @Column(name = "complexity_score")
     private Integer complexityScore;

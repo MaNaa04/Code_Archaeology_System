@@ -73,7 +73,7 @@ public class CommitService {
                 .commitDate(commit.getCommitDate())
                 .parentHashes(commit.getParentHashes())
                 .branchName(commit.getBranchName())
-                .commitType(commit.getCommitType())
+                .classification(commit.getClassification())
                 .complexityScore(commit.getComplexityScore())
                 .build();
     }

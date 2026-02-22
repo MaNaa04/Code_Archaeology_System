@@ -1,5 +1,6 @@
 package com.codearcheology.repository.service;
 
+import com.codearcheology.analysis.service.CommitClassificationService;
 import com.codearcheology.repository.entity.Commit;
 import com.codearcheology.repository.entity.Repository;
 import com.codearcheology.repository.repository.CommitRepository;
@@ -25,6 +26,7 @@ public class CommitBatchService {
 
     private final CommitRepository commitRepository;
     private final EntityManager entityManager;
+    private final CommitClassificationService commitClassificationService;
 
     private static final int BATCH_SIZE = 500;
 
@@ -52,20 +54,10 @@ public class CommitBatchService {
             commit.setShortHash(revCommit.abbreviate(7).name());
             commit.setCommitMessage(revCommit.getFullMessage());
 
-            // 🔥 Commit Classification
-            String message = revCommit.getFullMessage().toLowerCase();
-
-            if (message.contains("fix") || message.contains("bug")) {
-                commit.setCommitType("BUG_FIX");
-            } else if (message.contains("refactor")) {
-                commit.setCommitType("REFACTOR");
-            } else if (message.contains("feat") || message.contains("feature")) {
-                commit.setCommitType("FEATURE");
-            } else if (message.contains("test")) {
-                commit.setCommitType("TEST");
-            } else {
-                commit.setCommitType("OTHER");
-            }
+            // 🔥 Enum-based Commit Classification
+            commit.setClassification(
+                    commitClassificationService.classify(revCommit.getFullMessage())
+            );
 
             commit.setCommitDate(
                     Instant.ofEpochSecond(revCommit.getCommitTime())

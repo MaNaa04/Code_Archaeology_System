@@ -1,5 +1,6 @@
 package com.codearcheology.repository.dto;
 
+import com.codearcheology.analysis.enums.CommitType;
 import lombok.Builder;
 import lombok.Data;
 
@@ -20,6 +21,6 @@ public class CommitDTO {
     private LocalDateTime commitDate;
     private String parentHashes;
     private String branchName;
-    private String commitType;
+    private CommitType classification;
     private Integer complexityScore;
 }

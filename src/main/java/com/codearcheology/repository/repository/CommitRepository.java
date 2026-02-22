@@ -56,12 +56,12 @@ public interface CommitRepository extends JpaRepository<Commit, Long> {
 
     @Query("""
         SELECT new com.codearcheology.repository.dto.CommitTypeSummaryDTO(
-            c.commitType,
+            c.classification,
             COUNT(c.id)
         )
         FROM Commit c
         WHERE c.repository.id = :repositoryId
-        GROUP BY c.commitType
+        GROUP BY c.classification
         ORDER BY COUNT(c.id) DESC
     """)
     List<CommitTypeSummaryDTO> getCommitTypeSummary(@Param("repositoryId") Long repositoryId);
