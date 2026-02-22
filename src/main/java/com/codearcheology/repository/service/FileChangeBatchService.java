@@ -1,0 +1,129 @@
+package com.codearcheology.repository.service;
+
+import com.codearcheology.repository.entity.Commit;
+import com.codearcheology.repository.entity.CommitFileChange;
+import com.codearcheology.repository.entity.FileEntity;
+import com.codearcheology.repository.repository.CommitFileChangeRepository;
+import com.codearcheology.repository.repository.FileRepository;
+import jakarta.persistence.EntityManager;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.*;
+
+@Service
+@RequiredArgsConstructor
+@Slf4j
+public class FileChangeBatchService {
+
+    private final FileRepository fileRepository;
+    private final CommitFileChangeRepository commitFileChangeRepository;
+    private final EntityManager entityManager;
+
+    private static final int BATCH_SIZE = 500;
+
+    @Transactional
+    public void saveFileChanges(Long repositoryId,
+                                Commit commit,
+                                List<CommitFileChange> changes,
+                                Map<String, FileEntity> fileCache) {
+
+        // 🔥 File cache passed from caller - no more reloading!
+        // (Previously loaded ALL files on EVERY commit - now loaded ONCE per repository)
+
+        List<CommitFileChange> buffer = new ArrayList<>();
+        List<FileEntity> newFiles = new ArrayList<>();
+
+        for (CommitFileChange change : changes) {
+
+            // 🔥 Check cache instead of DB query
+            FileEntity fileEntity = fileCache.get(change.getNewPath());
+
+            if (fileEntity == null) {
+                // New file - add to batch
+                fileEntity = new FileEntity();
+                fileEntity.setRepositoryId(repositoryId);
+                fileEntity.setFilePath(change.getNewPath());
+                fileEntity.setFirstCommitId(commit.getId());
+                fileEntity.setCreatedAt(java.time.LocalDateTime.now());
+
+                newFiles.add(fileEntity);
+                fileCache.put(fileEntity.getFilePath(), fileEntity);
+            }
+
+            // Always update last commit
+            fileEntity.setLastCommitId(commit.getId());
+
+            change.setFile(fileEntity);
+            change.setCommit(commit);
+
+            buffer.add(change);
+
+            if (buffer.size() >= BATCH_SIZE) {
+                flush(buffer, newFiles);
+            }
+        }
+
+        if (!buffer.isEmpty()) {
+            flush(buffer, newFiles);
+        }
+    }
+
+    private void flush(List<CommitFileChange> buffer, List<FileEntity> newFiles) {
+
+        // Batch save new files first
+        if (!newFiles.isEmpty()) {
+            fileRepository.saveAll(newFiles);
+            fileRepository.flush();
+            newFiles.clear();
+        }
+
+        commitFileChangeRepository.saveAll(buffer);
+        commitFileChangeRepository.flush();
+
+        entityManager.clear();
+        buffer.clear();
+    }
+
+    @Transactional
+    public void saveAllChanges(Long repositoryId,
+                               List<CommitFileChange> changes,
+                               Map<String, FileEntity> fileCache) {
+
+        // Step 1: Collect new files for batch insert
+        List<FileEntity> newFiles = new ArrayList<>();
+
+        for (CommitFileChange change : changes) {
+
+            FileEntity fileEntity = fileCache.get(change.getNewPath());
+
+            if (fileEntity == null) {
+                // New file - add to batch
+                fileEntity = new FileEntity();
+                fileEntity.setRepositoryId(repositoryId);
+                fileEntity.setFilePath(change.getNewPath());
+                fileEntity.setFirstCommitId(change.getCommit().getId());
+                fileEntity.setCreatedAt(java.time.LocalDateTime.now());
+
+                newFiles.add(fileEntity);
+                fileCache.put(fileEntity.getFilePath(), fileEntity);
+            }
+
+            fileEntity.setLastCommitId(change.getCommit().getId());
+
+            change.setFile(fileEntity);
+        }
+
+        // Step 2: Batch save all new files
+        if (!newFiles.isEmpty()) {
+            fileRepository.saveAll(newFiles);
+            fileRepository.flush();
+        }
+
+        // Step 3: Batch save all file changes
+        commitFileChangeRepository.saveAll(changes);
+        commitFileChangeRepository.flush();
+    }
+}
