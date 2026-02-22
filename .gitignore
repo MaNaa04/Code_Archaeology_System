@@ -1,4 +1,6 @@
+# ===============================
 # Maven
+# ===============================
 target/
 pom.xml.tag
 pom.xml.releaseBackup
@@ -10,7 +12,9 @@ buildNumber.properties
 .mvn/timing.properties
 .mvn/wrapper/maven-wrapper.jar
 
+# ===============================
 # IDE
+# ===============================
 .idea/
 *.iml
 *.iws
@@ -21,36 +25,53 @@ buildNumber.properties
 .settings/
 bin/
 
-# Repository Storage - CRITICAL: Never commit cloned repos!
+# ===============================
+# Repository Storage (CRITICAL)
+# ===============================
 .repos-storage/
 repos-storage/
 .code-archaeology/
 
+# ===============================
 # Logs
+# ===============================
 *.log
 logs/
 spring.log
 
+# ===============================
 # Environment & Secrets
+# ===============================
 .env
 .env.local
 application-local.yml
 application-dev.yml
 application-prod.yml
 
+# ===============================
 # OS
+# ===============================
 .DS_Store
 Thumbs.db
+
+# ===============================
+# Temporary files
+# ===============================
 *.swp
 *.swo
 *~
-
-# Temporary files
 *.tmp
 *.temp
 *.bak
 
+# ===============================
 # Database
+# ===============================
 *.db
 *.sqlite
 *.h2.db
+
+# ===============================
+# Spring Boot
+# ===============================
+*.pid

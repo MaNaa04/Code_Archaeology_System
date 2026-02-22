@@ -1,29 +1,28 @@
-version: '3.8'
-
 services:
   postgres:
-    image: postgres:15
-    container_name: codearch-postgres
-    ports:
-      - "5433:5432"
+    image: postgres:16-alpine
+    container_name: code-archaeology-db
+    restart: unless-stopped
     environment:
-      POSTGRES_DB: code_archaeology
-      POSTGRES_USER: dev
-      POSTGRES_PASSWORD: dev123
+      POSTGRES_DB: ${DB_NAME:-code_archaeology}
+      POSTGRES_USER: ${DB_USERNAME:-dev}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-dev123}
+    ports:
+      - "${DB_PORT:-5433}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USERNAME:-dev} -d ${DB_NAME:-code_archaeology}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   redis:
     image: redis:7-alpine
-    container_name: codearch-redis
+    container_name: code-archaeology-redis
+    restart: unless-stopped
     ports:
       - "6379:6379"
-
-  adminer:
-    image: adminer
-    container_name: codearch-adminer
-    ports:
-      - "8081:8080"
 
 volumes:
   postgres_data:

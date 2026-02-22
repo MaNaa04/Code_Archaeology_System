@@ -5,7 +5,7 @@ import org.springframework.stereotype.Service;
 /**
  * Service for analysis-related business logic (Developer B domain)
  */
-@Service
+//@Service
 public class AnalysisService {
 
     // Analysis service methods will be added here

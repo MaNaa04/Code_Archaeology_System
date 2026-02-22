@@ -11,8 +11,8 @@ import java.time.LocalDateTime;
 /**
  * Entity representing a code analysis result (Developer B domain)
  */
-@Entity
-@Table(name = "analyses")
+//@Entity
+//@Table(name = "analyses")
 @Data
 @Builder
 @NoArgsConstructor
