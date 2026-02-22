@@ -1,56 +1,77 @@
-# Environment variables / secrets
-.env
-
-# Compiled class files
-*.class
-
+# ===============================
 # Maven
+# ===============================
 target/
-!.mvn/wrapper/maven-wrapper.jar
-!**/src/main/**/target/
-!**/src/test/**/target/
+pom.xml.tag
+pom.xml.releaseBackup
+pom.xml.versionsBackup
+pom.xml.next
+release.properties
+dependency-reduced-pom.xml
+buildNumber.properties
+.mvn/timing.properties
+.mvn/wrapper/maven-wrapper.jar
 
-# IntelliJ IDEA
+# ===============================
+# IDE
+# ===============================
 .idea/
-*.iws
 *.iml
+*.iws
 *.ipr
-
-# VS Code
 .vscode/
-
-# Eclipse
-.apt_generated
 .classpath
-.factorypath
 .project
-.settings
-.springBeans
-.sts4-cache
+.settings/
+bin/
 
-# Package files
-*.jar
-*.war
-*.nar
-*.ear
-*.zip
-*.tar.gz
-*.rar
+# ===============================
+# Repository Storage (CRITICAL)
+# ===============================
+.repos-storage/
+repos-storage/
+.code-archaeology/
 
-# Log files
+# ===============================
+# Logs
+# ===============================
 *.log
 logs/
+spring.log
 
-# OS generated files
+# ===============================
+# Environment & Secrets
+# ===============================
+.env
+.env.local
+application-local.yml
+application-dev.yml
+application-prod.yml
+
+# ===============================
+# OS
+# ===============================
 .DS_Store
 Thumbs.db
-ehthumbs.db
-Desktop.ini
 
-# Spring Boot
-*.pid
-
+# ===============================
 # Temporary files
+# ===============================
 *.swp
 *.swo
 *~
+*.tmp
+*.temp
+*.bak
+
+# ===============================
+# Database
+# ===============================
+*.db
+*.sqlite
+*.h2.db
+
+# ===============================
+# Spring Boot
+# ===============================
+*.pid

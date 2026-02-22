@@ -1,12 +1,369 @@
 package com.codearcheology.repository.service;
 
+import com.codearcheology.config.StorageConfig;
+import com.codearcheology.repository.entity.Repository;
+import com.codearcheology.repository.repository.CommitFileChangeRepository;
+import com.codearcheology.repository.repository.CommitRepository;
+import com.codearcheology.repository.repository.FileRepository;
+import com.codearcheology.repository.repository.RepositoryRepository;
+import com.codearcheology.shared.dto.RepositoryDTO;
+import com.codearcheology.shared.dto.RepositoryHealthDTO;
+import com.codearcheology.shared.dto.RepositoryStatusDTO;
+import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
+import org.springframework.util.FileSystemUtils;
 
-/**
- * Service for repository-related business logic (Developer A domain)
- */
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Optional;
+
 @Service
+@RequiredArgsConstructor
+@Slf4j
 public class RepositoryService {
 
-    // Repository service methods will be added here
+    private final RepositoryRepository repositoryRepository;
+    private final GitIngestionService gitIngestionService;
+    private final CommitRepository commitRepository;
+    private final FileRepository fileRepository;
+    private final CommitFileChangeRepository commitFileChangeRepository;
+    private final StorageConfig storageConfig;
+
+    @Async("taskExecutor")
+    public void analyzeRepository(String repoUrl) {
+
+        String repoName = extractRepoName(repoUrl);
+
+        // 🔥 1️⃣ Deduplication Check
+        Optional<Repository> existing = repositoryRepository.findByUrl(repoUrl);
+
+        Repository repository;
+
+        if (existing.isPresent()) {
+
+            repository = existing.get();
+
+            if ("PROCESSING".equals(repository.getStatus())) {
+                log.warn("Repository already being processed: {}", repoUrl);
+                return;
+            }
+
+            if ("COMPLETED".equals(repository.getStatus())) {
+                log.info("Repository already analyzed, re-analyzing: {}", repoUrl);
+                // Allow re-analysis - update status to PROCESSING
+            }
+
+            // Reuse existing repository record
+            repository.setStatus("PROCESSING");
+            repository.setUpdatedAt(LocalDateTime.now());
+            repository = repositoryRepository.save(repository);
+
+        } else {
+
+            // 🔥 2️⃣ Create initial record
+            repository = new Repository();
+            repository.setUrl(repoUrl);
+            repository.setName(repoName);
+            repository.setStatus("PROCESSING");
+            repository.setCreatedAt(LocalDateTime.now());
+            repository.setUpdatedAt(LocalDateTime.now());
+
+            repository = repositoryRepository.save(repository);
+        }
+
+        // 🔥 Determine if this is first ingestion or refresh
+        Repository repo = repositoryRepository.findById(repository.getId())
+                .orElseThrow();
+
+        if (repo.getTotalCommits() == null || repo.getTotalCommits() == 0) {
+            repo.setStatus("PROCESSING");
+            log.info("First ingestion for repository: {}", repoName);
+        } else {
+            repo.setStatus("UPDATING");
+            log.info("Refreshing repository: {} (existing commits: {})", repoName, repo.getTotalCommits());
+        }
+
+        repositoryRepository.save(repo);
+
+        long startTime = System.currentTimeMillis();
+
+        try {
+
+            // 🔥 3️⃣ Trigger ingestion
+            gitIngestionService.processRepository(repoUrl, repo.getId());
+
+            // 🔥 Save clone path to database
+            String clonePath = storageConfig.getPath() + "/repo-" + repo.getId();
+            repo.setClonePath(clonePath);
+            repositoryRepository.save(repo);
+            log.info("Clone path saved: {}", clonePath);
+
+            // 🔥 4️⃣ Update commit count
+            long totalCommits =
+                    commitRepository.countByRepositoryId(repo.getId());
+
+            long endTime = System.currentTimeMillis();
+            long durationMs = endTime - startTime;
+
+            double durationSeconds = durationMs / 1000.0;
+            double commitsPerSecond = durationSeconds > 0
+                    ? totalCommits / durationSeconds
+                    : totalCommits;
+
+            repo.setTotalCommits((int) totalCommits);
+            repo.setStatus("COMPLETED");
+            repo.setLastAnalyzedAt(LocalDateTime.now());
+            repo.setLastAccessedAt(LocalDateTime.now());
+            repo.setUpdatedAt(LocalDateTime.now());
+
+            repositoryRepository.save(repo);
+
+            log.info("====================================");
+            log.info("Analysis completed for {}", repoName);
+            log.info("Total commits: {}", totalCommits);
+            log.info("Time taken: {} seconds", String.format("%.2f", durationSeconds));
+            log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
+            log.info("====================================");
+
+        } catch (Exception e) {
+
+            repo.setStatus("FAILED");
+            repo.setUpdatedAt(LocalDateTime.now());
+            repositoryRepository.save(repo);
+
+            log.error("Analysis failed for {}: {}", repoName, e.getMessage());
+        }
+    }
+
+    private String extractRepoName(String url) {
+
+        if (url == null || !url.contains("/")) {
+            return "unknown-repo";
+        }
+
+        String[] parts = url.split("/");
+        return parts[parts.length - 1].replace(".git", "");
+    }
+
+    public List<RepositoryDTO> getAllRepositories() {
+        return repositoryRepository.findAll()
+                .stream()
+                .map(this::mapToDTO)
+                .toList();
+    }
+
+    private RepositoryDTO mapToDTO(Repository repository) {
+
+        RepositoryDTO dto = new RepositoryDTO();
+        dto.setId(repository.getId());
+        dto.setUrl(repository.getUrl());
+        dto.setName(repository.getName());
+        dto.setStatus(repository.getStatus());
+        dto.setTotalCommits(repository.getTotalCommits());
+
+        return dto;
+    }
+
+    public RepositoryStatusDTO getRepositoryStatus(Long id) {
+
+        Repository repository = repositoryRepository.findById(id)
+                .orElseThrow(() ->
+                        new RuntimeException("Repository not found with id: " + id)
+                );
+
+        RepositoryStatusDTO dto = new RepositoryStatusDTO();
+        dto.setId(repository.getId());
+        dto.setStatus(repository.getStatus());
+        dto.setTotalCommits(repository.getTotalCommits());
+
+        return dto;
+    }
+
+
+    public RepositoryDTO getRepositoryById(Long id) {
+
+        Repository repository = repositoryRepository.findById(id)
+                .orElseThrow(() ->
+                        new RuntimeException("Repository not found with id: " + id)
+                );
+
+        return mapToDTO(repository);
+    }
+
+    public void deleteRepository(Long id) {
+
+        Repository repository = repositoryRepository.findById(id)
+                .orElseThrow(() ->
+                        new RuntimeException("Repository not found with id: " + id)
+                );
+
+        repositoryRepository.delete(repository);
+
+        log.info("Repository deleted successfully: {}", repository.getName());
+    }
+
+    @Async("taskExecutor")
+    public void refreshRepository(Long repositoryId) {
+
+        Repository repo = repositoryRepository.findById(repositoryId)
+                .orElseThrow(() -> new RuntimeException("Repository not found"));
+
+        String repoName = repo.getName();
+
+        repo.setStatus("UPDATING");
+        repo.setUpdatedAt(LocalDateTime.now());
+        repositoryRepository.save(repo);
+
+        log.info("Starting refresh for repository: {} (existing commits: {})",
+                repoName, repo.getTotalCommits());
+
+        long startTime = System.currentTimeMillis();
+
+        try {
+            gitIngestionService.processRepository(repo.getUrl(), repositoryId);
+
+            // 🔥 Ensure clone path is saved (in case it wasn't set during initial ingestion)
+            if (repo.getClonePath() == null || repo.getClonePath().isEmpty()) {
+                String clonePath = storageConfig.getPath() + "/repo-" + repositoryId;
+                repo.setClonePath(clonePath);
+                log.info("Clone path saved during refresh: {}", clonePath);
+            }
+
+            long totalCommits = commitRepository.countByRepositoryId(repositoryId);
+
+            long endTime = System.currentTimeMillis();
+            long durationMs = endTime - startTime;
+
+            double durationSeconds = durationMs / 1000.0;
+            double commitsPerSecond = durationSeconds > 0
+                    ? totalCommits / durationSeconds
+                    : totalCommits;
+
+            repo.setTotalCommits((int) totalCommits);
+            repo.setStatus("COMPLETED");
+            repo.setLastAnalyzedAt(LocalDateTime.now());
+            repo.setLastAccessedAt(LocalDateTime.now());
+            repo.setUpdatedAt(LocalDateTime.now());
+
+            repositoryRepository.save(repo);
+
+            log.info("====================================");
+            log.info("Refresh completed for {}", repoName);
+            log.info("Total commits: {}", totalCommits);
+            log.info("Time taken: {} seconds", String.format("%.2f", durationSeconds));
+            log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
+            log.info("====================================");
+
+        } catch (Exception e) {
+
+            repo.setStatus("FAILED");
+            repo.setUpdatedAt(LocalDateTime.now());
+            repositoryRepository.save(repo);
+
+            log.error("Refresh failed for repo {}: {}", repoName, e.getMessage());
+        }
+    }
+
+    public void cleanupRepository(Long id) {
+        Repository repository = repositoryRepository.findById(id)
+                .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
+
+        log.info("Starting cleanup for repository: {}", repository.getName());
+
+        // Delete from database (cascades to commits, files, changes)
+        repositoryRepository.delete(repository);
+        log.info("Database records deleted for repository: {}", repository.getName());
+
+        // Delete disk clone
+        if (repository.getClonePath() != null && !repository.getClonePath().isEmpty()) {
+            try {
+                Path clonePath = Path.of(repository.getClonePath());
+                if (Files.exists(clonePath)) {
+                    FileSystemUtils.deleteRecursively(clonePath);
+                    log.info("Disk clone deleted: {}", clonePath);
+                } else {
+                    log.warn("Clone path does not exist: {}", clonePath);
+                }
+            } catch (IOException e) {
+                log.error("Failed to delete disk clone: {}", e.getMessage());
+            }
+        }
+
+        log.info("Cleanup completed for repository: {}", repository.getName());
+    }
+
+    public RepositoryHealthDTO getRepositoryHealth(Long id) {
+        Repository repository = repositoryRepository.findById(id)
+                .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
+
+        // Total commits
+        Long totalCommits = commitRepository.countByRepositoryId(id);
+
+        // Total files
+        Long totalFiles = fileRepository.countByRepositoryId(id);
+
+        // Total file changes
+        Long totalFileChanges = commitFileChangeRepository.count();
+
+        // Contributor count
+        Long contributorCount = commitRepository.findTopContributors(id).stream().count();
+
+        // Average complexity
+        Double avgComplexity = commitRepository.findByRepositoryId(id)
+                .stream()
+                .filter(c -> c.getComplexityScore() != null)
+                .mapToInt(c -> c.getComplexityScore())
+                .average()
+                .orElse(0.0);
+
+        // Storage size on disk
+        String storageSize = "N/A";
+        if (repository.getClonePath() != null && !repository.getClonePath().isEmpty()) {
+            try {
+                Path clonePath = Path.of(repository.getClonePath());
+                if (Files.exists(clonePath)) {
+                    long sizeInBytes = Files.walk(clonePath)
+                            .filter(Files::isRegularFile)
+                            .mapToLong(path -> {
+                                try {
+                                    return Files.size(path);
+                                } catch (IOException e) {
+                                    return 0;
+                                }
+                            })
+                            .sum();
+                    storageSize = formatBytes(sizeInBytes);
+                }
+            } catch (IOException e) {
+                log.error("Failed to calculate storage size: {}", e.getMessage());
+            }
+        }
+
+        return RepositoryHealthDTO.builder()
+                .totalCommits(totalCommits)
+                .totalFiles(totalFiles)
+                .totalFileChanges(totalFileChanges)
+                .storageSizeOnDisk(storageSize)
+                .lastAnalyzed(repository.getLastAnalyzedAt())
+                .lastAccessed(repository.getLastAccessedAt())
+                .ingestionMode("FULL") // TODO: Store this in DB
+                .status(repository.getStatus())
+                .contributorCount(contributorCount.intValue())
+                .avgComplexityScore(avgComplexity)
+                .build();
+    }
+
+    private String formatBytes(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        int exp = (int) (Math.log(bytes) / Math.log(1024));
+        String pre = "KMGTPE".charAt(exp - 1) + "";
+        return String.format("%.2f %sB", bytes / Math.pow(1024, exp), pre);
+    }
+
 }

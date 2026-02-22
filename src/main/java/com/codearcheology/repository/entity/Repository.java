@@ -1,41 +1,49 @@
 package com.codearcheology.repository.entity;
 
 import jakarta.persistence.*;
-import lombok.AllArgsConstructor;
-import lombok.Builder;
-import lombok.Data;
-import lombok.NoArgsConstructor;
+import lombok.Getter;
+import lombok.Setter;
 
 import java.time.LocalDateTime;
 
-/**
- * Entity representing a code repository (Developer A domain)
- */
 @Entity
 @Table(name = "repositories")
-@Data
-@Builder
-@NoArgsConstructor
-@AllArgsConstructor
+@Getter
+@Setter
 public class Repository {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(nullable = false)
-    private String name;
-
-    @Column(nullable = false, unique = true)
+    @Column(nullable = false, unique = true, length = 500)
     private String url;
 
-    private String description;
+    @Column(nullable = false, length = 200)
+    private String name;
 
-    @Column(name = "created_at", nullable = false, updatable = false)
+    @Column(name = "clone_path", length = 500)
+    private String clonePath;
+
+    @Column(nullable = false, length = 50)
+    private String status;
+
+    @Column(name = "total_commits")
+    private Integer totalCommits;
+
+    @Column(name = "created_at")
     private LocalDateTime createdAt;
 
     @Column(name = "updated_at")
     private LocalDateTime updatedAt;
+
+    @Column(name = "last_analyzed_at")
+    private LocalDateTime lastAnalyzedAt;
+
+
+    @Column(name = "last_accessed_at")
+    private LocalDateTime lastAccessedAt;
+
 
     @PrePersist
     protected void onCreate() {
@@ -47,4 +55,5 @@ public class Repository {
     protected void onUpdate() {
         updatedAt = LocalDateTime.now();
     }
+
 }
