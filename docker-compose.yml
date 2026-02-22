@@ -1,0 +1,29 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: codearch-postgres
+    ports:
+      - "5433:5432"
+    environment:
+      POSTGRES_DB: code_archaeology
+      POSTGRES_USER: dev
+      POSTGRES_PASSWORD: dev123
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    container_name: codearch-redis
+    ports:
+      - "6379:6379"
+
+  adminer:
+    image: adminer
+    container_name: codearch-adminer
+    ports:
+      - "8081:8080"
+
+volumes:
+  postgres_data:
