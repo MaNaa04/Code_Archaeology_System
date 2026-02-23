@@ -1,6 +1,6 @@
 package com.codearcheology.analysis.service;
 
-import com.codearcheology.analysis.entity.CommitType;
+import com.codearcheology.analysis.enums.CommitType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;

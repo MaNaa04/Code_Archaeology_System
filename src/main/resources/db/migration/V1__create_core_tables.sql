@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS repositories (
    total_commits INTEGER DEFAULT 0,
    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-   last_analyzed_at TIMESTAMP
+   last_analyzed_at TIMESTAMP,
+   last_accessed_at TIMESTAMP
 );
 
 CREATE TABLE commits(
@@ -25,7 +26,7 @@ CREATE TABLE commits(
     commit_date TIMESTAMP NOT NULL,
     parent_hashes TEXT,
     branch_name VARCHAR(200),
-    commit_type VARCHAR(50),
+    classification VARCHAR(50) NOT NULL DEFAULT 'UNKNOWN',
     complexity_score INTEGER,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(repository_id, commit_hash)
@@ -34,6 +35,8 @@ CREATE TABLE commits(
 CREATE INDEX idx_commits_repo_id ON commits(repository_id);
 CREATE INDEX idx_commit_hash ON commits(commit_hash);
 CREATE INDEX idx_commit_date ON commits(commit_date);
+CREATE INDEX idx_commits_classification ON commits(classification);
+CREATE INDEX idx_commits_repo_classification ON commits(repository_id, classification);
 
 CREATE TABLE files (
     id BIGSERIAL PRIMARY KEY,
@@ -46,9 +49,7 @@ CREATE TABLE files (
     UNIQUE(repository_id, file_path)
 );
 
-
 CREATE INDEX idx_files_repo_id ON files(repository_id);
-
 
 CREATE TABLE commit_file_changes (
     id BIGSERIAL PRIMARY KEY,
@@ -65,5 +66,3 @@ CREATE TABLE commit_file_changes (
 
 CREATE INDEX idx_commit_file_changes_commit ON commit_file_changes(commit_id);
 CREATE INDEX idx_commit_file_changes_file ON commit_file_changes(file_id);
-
-

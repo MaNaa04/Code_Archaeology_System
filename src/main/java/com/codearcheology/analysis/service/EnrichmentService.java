@@ -2,6 +2,8 @@ package com.codearcheology.analysis.service;
 
 import com.codearcheology.analysis.entity.PullRequest;
 import com.codearcheology.analysis.repository.PullRequestRepository;
+import com.codearcheology.repository.entity.Repository;
+import com.codearcheology.repository.repository.RepositoryRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -20,6 +22,8 @@ public class EnrichmentService {
 
    private final PullRequestRepository prRepository;
 
+   private final RepositoryRepository repositoryRepository;
+
 
     // Regex to find standard GitHub issue linkages in text
     private static final Pattern ISSUE_PATTERN = Pattern.compile("(?i)(?:fixes|closes|resolves)\\s+#(\\d+)");
@@ -27,10 +31,12 @@ public class EnrichmentService {
     public void ingestRepositoryMetadata(String owner, String repo, Long internalRepoId) {
         log.info("Starting enrichment extraction for {}/{}", owner, repo);
 
+        Repository repoRef = repositoryRepository.getReferenceById(internalRepoId);
+
         gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
                 .map(dto -> PullRequest.builder()
                         .prID(dto.getNumber()) // Map the GitHub PR number as our Primary Key
-                        .repositoryID(internalRepoId)
+                        .repository(repoRef)
                         .title(dto.getTitle())
                         .body(dto.getBody())
                         .state(dto.getState())

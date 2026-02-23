@@ -1,9 +1,7 @@
 package com.codearcheology.repository.controller;
 
 import com.codearcheology.repository.dto.CommitTimelineDTO;
-import com.codearcheology.repository.dto.CommitTypeSummaryDTO;
 import com.codearcheology.repository.dto.ContributorDTO;
-import com.codearcheology.repository.dto.HotspotDTO;
 import com.codearcheology.repository.service.CommitService;
 import com.codearcheology.repository.service.RepositoryService;
 import com.codearcheology.shared.dto.RepositoryDTO;
@@ -226,31 +224,6 @@ public class RepositoryController {
     }
 
     @Operation(
-            summary = "Get file hotspots",
-            description = "Returns most frequently changed files, ordered by change count descending. " +
-                    "Useful for identifying technical debt and risky files."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Hotspots retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = HotspotDTO.class)
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}/hotspots")
-    public ResponseEntity<List<HotspotDTO>> getHotspots(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        return ResponseEntity.ok(commitService.getHotspots(id));
-    }
-
-    @Operation(
             summary = "Get commit timeline",
             description = "Returns commit activity aggregated by month (YYYY-MM format). " +
                     "Useful for visualizing development velocity and activity patterns."
@@ -304,34 +277,6 @@ public class RepositoryController {
             @PathVariable Long id) {
         // ...existing code...
         return ResponseEntity.ok(commitService.getContributors(id));
-    }
-
-    @Operation(
-            summary = "Get commit classification summary",
-            description = "Returns distribution of commit types (BUG_FIX, FEATURE, REFACTOR, TEST, OTHER). " +
-                    "Useful for understanding development patterns and quality metrics."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Classification summary retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = CommitTypeSummaryDTO.class),
-                            examples = @ExampleObject(
-                                    value = "[{ \"commitType\": \"BUG_FIX\", \"count\": 345 }]"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}/classification-summary")
-    public ResponseEntity<List<CommitTypeSummaryDTO>> getClassificationSummary(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        return ResponseEntity.ok(commitService.getCommitTypeSummary(id));
     }
 
     @Operation(

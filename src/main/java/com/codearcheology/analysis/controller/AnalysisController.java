@@ -2,16 +2,22 @@ package com.codearcheology.analysis.controller;
 
 import com.codearcheology.analysis.dto.GitHubIssueDto;
 import com.codearcheology.analysis.dto.GitHubPullRequestDto;
-import com.codearcheology.analysis.entity.CommitType;
+import com.codearcheology.analysis.enums.CommitType;
 import com.codearcheology.analysis.service.CommitClassificationService;
 import com.codearcheology.analysis.service.GitHubApiClient;
+import com.codearcheology.repository.dto.CommitDTO;
+import com.codearcheology.repository.dto.CommitTypeSummaryDTO;
+import com.codearcheology.repository.dto.HotspotDTO;
+import com.codearcheology.repository.service.CommitService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import reactor.core.publisher.Flux;
 
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -23,6 +29,7 @@ public class AnalysisController {
 
     private final GitHubApiClient gitHubApiClient;
     private final CommitClassificationService classificationService;
+    private final CommitService commitService;
 
     @GetMapping("/repo/{repoId}/prs/timeline")
     @Operation(summary = "Get PR Timeline", description = "Returns live PRs from GitHub to verify the WebClient pipeline.")
@@ -57,23 +64,28 @@ public class AnalysisController {
         );
     }
 
-    // --- PENDING DEVELOPER A INTEGRATION ENDPOINTS ---
-
     @GetMapping("/repo/{repoId}/commits/classified")
-    @Operation(summary = "Get Classified Commits", description = "Pending Developer A DB sync: Waiting for core Commits table.")
-    public String getClassifiedCommits(@PathVariable Long repoId, @RequestParam(required = false) CommitType type) {
-        return "Pending: Waiting for Developer A's Commit entity to map the database foreign keys.";
+    @Operation(summary = "Get Classified Commits", description = "Returns commit classification distribution for a repository.")
+    public ResponseEntity<List<CommitTypeSummaryDTO>> getClassifiedCommits(
+            @PathVariable Long repoId) {
+
+        log.info("Fetching classification summary for repo: {}", repoId);
+        return ResponseEntity.ok(commitService.getCommitTypeSummary(repoId));
     }
 
     @GetMapping("/commits/{commitHash}/context")
-    @Operation(summary = "Get Commit Context", description = "Pending Developer A DB sync: Waiting for core Commits table.")
-    public String getCommitContext(@PathVariable String commitHash) {
-        return "Pending: Waiting for Developer A's Commit entity.";
+    @Operation(summary = "Get Commit Context", description = "Returns commit details including classification, author, and metadata.")
+    public ResponseEntity<CommitDTO> getCommitContext(@PathVariable String commitHash) {
+
+        log.info("Fetching commit context for: {}", commitHash);
+        return ResponseEntity.ok(commitService.getCommitByHash(commitHash));
     }
 
     @GetMapping("/repo/{repoId}/hotspots")
-    @Operation(summary = "Get Code Hotspots", description = "Placeholder for Phase 3.")
-    public String getHotspots(@PathVariable Long repoId) {
-        return "Phase 3 feature.";
+    @Operation(summary = "Get Code Hotspots", description = "Returns most frequently changed files, useful for identifying technical debt.")
+    public ResponseEntity<List<HotspotDTO>> getHotspots(@PathVariable Long repoId) {
+
+        log.info("Fetching hotspots for repo: {}", repoId);
+        return ResponseEntity.ok(commitService.getHotspots(repoId));
     }
 }

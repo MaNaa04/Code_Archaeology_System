@@ -14,6 +14,7 @@ import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -35,12 +36,13 @@ public class OnDemandDiffService {
      * Generate diff on-demand for a specific commit without storing it
      * Always uses existing persistent clone - no temporary clones
      */
+    @Transactional(readOnly = true)
     public CommitDiffDTO generateDiff(String commitHash) {
 
         log.info("Generating on-demand diff for commit: {}", commitHash);
 
-        // Find commit in database
-        Commit commit = commitRepository.findByCommitHash(commitHash)
+        // Find commit in database with repository eagerly loaded
+        Commit commit = commitRepository.findByCommitHashWithRepository(commitHash)
                 .orElseThrow(() -> new RuntimeException("Commit not found: " + commitHash));
 
         Repository repository = commit.getRepository();

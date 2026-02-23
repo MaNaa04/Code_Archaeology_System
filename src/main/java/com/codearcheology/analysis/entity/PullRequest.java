@@ -1,10 +1,8 @@
 package com.codearcheology.analysis.entity;
 
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.Id;
-import jakarta.persistence.Table;
+import com.codearcheology.repository.entity.Repository;
+import jakarta.persistence.*;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -24,8 +22,9 @@ public class PullRequest {
         @Column(name ="pr_id" , unique = true , nullable = false)
         private long prID; // The actual GitHub PR Number/ID
 
-    @Column(name = "repository_id", nullable = false)
-        private long repositoryID; // Links to Developer A's Repository table
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "repository_id", nullable = false)
+    private Repository repository;
 
 
         private String title;

@@ -56,7 +56,7 @@ public class CommitBatchService {
 
             // 🔥 Enum-based Commit Classification
             commit.setClassification(
-                    commitClassificationService.classify(revCommit.getFullMessage())
+                    commitClassificationService.classifyCommit(revCommit.getFullMessage())
             );
 
             commit.setCommitDate(

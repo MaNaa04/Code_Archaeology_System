@@ -1,5 +1,6 @@
 package com.codearcheology.analysis.entity;
 
+import com.codearcheology.repository.entity.Repository;
 import jakarta.persistence.*;
 import lombok.*;
 import java.time.ZonedDateTime;
@@ -16,8 +17,9 @@ public class Issue {
     @Column(name = "issue_id", unique = true, nullable = false)
     private Long issueId; // The actual GitHub Issue Number
 
-    @Column(name = "repository_id", nullable = false)
-    private Long repositoryId;
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "repository_id", nullable = false)
+    private Repository repository;
 
     private String title;
 

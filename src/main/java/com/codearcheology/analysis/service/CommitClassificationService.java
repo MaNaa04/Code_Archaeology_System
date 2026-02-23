@@ -1,6 +1,6 @@
 package com.codearcheology.analysis.service;
 
-import com.codearcheology.analysis.entity.CommitType;
+import com.codearcheology.analysis.enums.CommitType;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.stereotype.Service;
@@ -24,7 +24,7 @@ public class CommitClassificationService {
     public CommitType classifyCommit(String commitMessage) {
 
         log.info("CACHE MISS: Executing heavy classification logic for: '{}'", commitMessage);
-        
+
         if (commitMessage == null || commitMessage.trim().isEmpty()) {
             return CommitType.UNKNOWN;
         }

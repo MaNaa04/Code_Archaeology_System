@@ -22,6 +22,9 @@ public interface CommitRepository extends JpaRepository<Commit, Long> {
             Long repositoryId
     );
 
+    @Query("SELECT c FROM Commit c JOIN FETCH c.repository WHERE c.commitHash = :commitHash")
+    Optional<Commit> findByCommitHashWithRepository(@Param("commitHash") String commitHash);
+
     Optional<Commit> findByCommitHash(String commitHash);
 
     List<Commit> findByRepositoryId(Long repositoryId);
