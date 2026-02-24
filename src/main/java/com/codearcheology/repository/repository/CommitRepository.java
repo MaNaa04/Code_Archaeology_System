@@ -33,6 +33,8 @@ public interface CommitRepository extends JpaRepository<Commit, Long> {
 
     Optional<Commit> findTopByRepositoryIdOrderByCommitDateDesc(Long repositoryId);
 
+    Optional<Commit> findByRepository_IdAndShortHash(Long repositoryId, String shortHash);
+
     @Query("""
         SELECT new com.codearcheology.repository.dto.CommitTimelineDTO(
             FUNCTION('TO_CHAR', c.commitDate, 'YYYY-MM'),

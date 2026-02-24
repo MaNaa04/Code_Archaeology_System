@@ -3,6 +3,8 @@ package com.codearcheology.analysis.controller;
 import com.codearcheology.analysis.dto.GitHubIssueDto;
 import com.codearcheology.analysis.dto.GitHubPullRequestDto;
 import com.codearcheology.analysis.enums.CommitType;
+import com.codearcheology.analysis.repository.IssueRepository;
+import com.codearcheology.analysis.repository.PullRequestRepository;
 import com.codearcheology.analysis.service.CommitClassificationService;
 import com.codearcheology.analysis.service.GitHubApiClient;
 import com.codearcheology.repository.dto.CommitDTO;
@@ -30,27 +32,44 @@ public class AnalysisController {
     private final GitHubApiClient gitHubApiClient;
     private final CommitClassificationService classificationService;
     private final CommitService commitService;
-
-    @GetMapping("/repo/{repoId}/prs/timeline")
-    @Operation(summary = "Get PR Timeline", description = "Returns live PRs from GitHub to verify the WebClient pipeline.")
-    public Flux<GitHubPullRequestDto> getPrTimeline(
-            @PathVariable Long repoId,
-            @RequestParam String owner,
-            @RequestParam String repoName) {
-
-        log.info("Fetching live PRs via WebClient for {}/{}", owner, repoName);
-        return gitHubApiClient.fetchPullRequestsForRepo(owner, repoName);
-    }
-
-    @GetMapping("/repo/{repoId}/issues/linked")
-    @Operation(summary = "Get Linked Issues", description = "Returns live Issues from GitHub to verify data mapping and filtering.")
-    public Flux<GitHubIssueDto> getLinkedIssues(
-            @PathVariable Long repoId,
-            @RequestParam String owner,
-            @RequestParam String repoName) {
-
-        log.info("Fetching live Issues via WebClient for {}/{}", owner, repoName);
-        return gitHubApiClient.fetchIssuesForRepo(owner, repoName);
+    private final PullRequestRepository pullRequestRepository;
+    private final IssueRepository issueRepository;    @GetMapping("/repo/{repoId}/prs/timeline")
+    @Operation(summary = "Get PR Timeline", description = "Returns PRs from database for a repository.")
+    public ResponseEntity<List<GitHubPullRequestDto>> getPrTimeline(@PathVariable Long repoId) {
+        log.info("Fetching PRs from database for repo: {}", repoId);
+        List<GitHubPullRequestDto> prs = pullRequestRepository.findByRepository_Id(repoId)
+                .stream()
+                .map(pr -> {
+                    GitHubPullRequestDto dto = new GitHubPullRequestDto();
+                    dto.setId((long) pr.getPrID());
+                    dto.setNumber(pr.getPrID());
+                    dto.setTitle(pr.getTitle());
+                    dto.setBody(pr.getBody());
+                    dto.setState(pr.getState());
+                    dto.setCreatedAt(pr.getCreatedAt());
+                    dto.setMergedAt(pr.getMergedAt());
+                    return dto;
+                })
+                .toList();
+        return ResponseEntity.ok(prs);
+    }    @GetMapping("/repo/{repoId}/issues/linked")
+    @Operation(summary = "Get Linked Issues", description = "Returns Issues from database for a repository.")
+    public ResponseEntity<List<GitHubIssueDto>> getLinkedIssues(@PathVariable Long repoId) {
+        log.info("Fetching Issues from database for repo: {}", repoId);
+        List<GitHubIssueDto> issues = issueRepository.findByRepository_Id(repoId)
+                .stream()
+                .map(issue -> {
+                    GitHubIssueDto dto = new GitHubIssueDto();
+                    dto.setId(issue.getIssueId());
+                    dto.setNumber(issue.getIssueId());
+                    dto.setTitle(issue.getTitle());
+                    dto.setBody(issue.getBody());
+                    dto.setState(issue.getState());
+                    dto.setCreatedAt(issue.getCreatedAt());
+                    return dto;
+                })
+                .toList();
+        return ResponseEntity.ok(issues);
     }
 
     @GetMapping("/commits/classify/test")

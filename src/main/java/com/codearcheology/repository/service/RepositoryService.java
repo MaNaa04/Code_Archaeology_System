@@ -1,5 +1,6 @@
 package com.codearcheology.repository.service;
 
+import com.codearcheology.analysis.service.EnrichmentService;
 import com.codearcheology.config.StorageConfig;
 import com.codearcheology.repository.entity.Repository;
 import com.codearcheology.repository.repository.CommitFileChangeRepository;
@@ -34,6 +35,7 @@ public class RepositoryService {
     private final FileRepository fileRepository;
     private final CommitFileChangeRepository commitFileChangeRepository;
     private final StorageConfig storageConfig;
+    private final EnrichmentService enrichmentService;
 
     @Async("taskExecutor")
     public void analyzeRepository(String repoUrl) {
@@ -131,6 +133,12 @@ public class RepositoryService {
             log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
             log.info("====================================");
 
+            // 🔥 Trigger enrichment: fetch and save PRs & Issues from GitHub
+            String[] ownerRepo = extractOwnerAndRepo(repoUrl);
+            if (ownerRepo != null) {
+                enrichmentService.ingestRepositoryMetadata(ownerRepo[0], ownerRepo[1], repo.getId());
+            }
+
         } catch (Exception e) {
 
             repo.setStatus("FAILED");
@@ -149,6 +157,24 @@ public class RepositoryService {
 
         String[] parts = url.split("/");
         return parts[parts.length - 1].replace(".git", "");
+    }
+
+    private String[] extractOwnerAndRepo(String url) {
+        // Handles: https://github.com/owner/repo.git or https://github.com/owner/repo
+        if (url == null || !url.contains("github.com")) {
+            return null;
+        }
+
+        try {
+            String path = url.replace("https://github.com/", "").replace(".git", "");
+            String[] parts = path.split("/");
+            if (parts.length >= 2) {
+                return new String[]{parts[0], parts[1]};
+            }
+        } catch (Exception e) {
+            log.warn("Failed to extract owner/repo from URL: {}", url);
+        }
+        return null;
     }
 
     public List<RepositoryDTO> getAllRepositories() {
