@@ -12,8 +12,9 @@ import com.codearcheology.repository.repository.CommitPullRequestRepository;
 import com.codearcheology.repository.repository.CommitRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
+import reactor.core.publisher.Flux;
+import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
 import java.util.HashSet;
@@ -39,43 +40,42 @@ public class CommitLinkingService {
     // Extended regex patterns for issue linking
     private static final Pattern CLOSE_KEYWORD_PATTERN = Pattern.compile(
             "(?i)(?:closes?|resolves?|fixes?|addresses?|refs?|references?|see)\\s+#(\\d+)");
-    
+
     private static final Pattern MERGE_PR_PATTERN = Pattern.compile(
             "(?i)merge pull request #(\\d+)");
 
     /**
      * Links commits to issues by scanning commit messages for issue references.
-     * Runs asynchronously to avoid blocking the main thread.
+     * Called from the enrichment reactive pipeline on boundedElastic scheduler.
      */
-    @Async("taskExecutor")
     public void linkCommitsToIssues(Long repositoryId) {
         log.info("Starting commit-issue linking for repository {}", repositoryId);
-        
+
         try {
             List<Commit> commits = commitRepository.findByRepositoryId(repositoryId);
             List<Issue> issues = issueRepository.findByRepository_Id(repositoryId);
-            
+
             if (commits.isEmpty() || issues.isEmpty()) {
                 log.info("No commits or issues found for repository {}, skipping linking", repositoryId);
                 return;
             }
-            
+
             // Create a set of valid issue IDs for quick lookup
             Set<Long> validIssueIds = issues.stream()
                     .map(Issue::getIssueId)
                     .collect(Collectors.toSet());
-            
+
             int linkedCount = 0;
-            
+
             for (Commit commit : commits) {
                 Set<Long> linkedIssueNumbers = extractIssueNumbers(commit.getCommitMessage());
-                
+
                 for (Long issueNumber : linkedIssueNumbers) {
                     // Only link if the issue exists in our database
                     if (validIssueIds.contains(issueNumber)) {
                         if (!commitIssueRepository.existsByCommit_IdAndIssue_IssueId(
                                 commit.getId(), issueNumber)) {
-                            
+
                             Issue issue = issueRepository.findById(issueNumber).orElse(null);
                             if (issue != null) {
                                 CommitIssue commitIssue = CommitIssue.builder()
@@ -89,7 +89,7 @@ public class CommitLinkingService {
                     }
                 }
             }
-            
+
             log.info("Linked {} commit-issue relationships for repository {}", linkedCount, repositoryId);
         } catch (Exception e) {
             log.error("Error during commit-issue linking for repository {}", repositoryId, e);
@@ -99,55 +99,56 @@ public class CommitLinkingService {
     /**
      * Links commits to PRs using GitHub API - more reliable than message parsing.
      * Uses reactive approach with bounded elastic scheduler for blocking calls.
+     * Processes up to 20 PRs concurrently for significantly improved performance.
+     * Called from the enrichment reactive pipeline on boundedElastic scheduler.
      */
-    @Async("taskExecutor")
     public void linkCommitsToPullRequests(String owner, String repo, Long repositoryId) {
         log.info("Starting commit-PR linking for {}/{}", owner, repo);
-        
+
         try {
             List<PullRequest> prs = pullRequestRepository.findByRepository_Id(repositoryId);
-            
+
             if (prs.isEmpty()) {
                 log.info("No PRs found for repository {}, skipping PR linking", repositoryId);
                 return;
             }
-            
+
             AtomicInteger totalLinked = new AtomicInteger();
-            
-            for (PullRequest pr : prs) {
-                List<String> prCommitShas = gitHubApiClient.fetchPRCommits(owner, repo, (int) pr.getPrID())
-                        .subscribeOn(Schedulers.boundedElastic())
-                        .map(ghCommit -> ghCommit.getSha())
-                        .collectList()
-                        .block();
-                
-                if (prCommitShas == null || prCommitShas.isEmpty()) {
-                    continue;
-                }
-                
-                for (String sha : prCommitShas) {
-                    if (sha != null && sha.length() >= 7) {
-                        String shortSha = sha.substring(0, 7);
-                        
-                        commitRepository.findByRepository_IdAndShortHash(repositoryId, shortSha)
-                                .ifPresent(commit -> {
-                                    if (!commitPullRequestRepository.existsByCommit_IdAndPullRequest_PrID(
-                                            commit.getId(), pr.getPrID())) {
-                                        CommitPullRequest cpr = CommitPullRequest.builder()
-                                                .commit(commit)
-                                                .pullRequest(pr)
-                                                .build();
-                                        commitPullRequestRepository.save(cpr);
-                                        totalLinked.getAndIncrement();
-                                        log.debug("Linked commit {} to PR #{}", shortSha, pr.getPrID());
-                                    }
-                                });
-                    }
-                }
-                
-                log.info("Linked commits to PR #{}", pr.getPrID());
-            }
-            
+
+            Flux.fromIterable(prs)
+                    .flatMap(pr -> gitHubApiClient.fetchPRCommits(owner, repo, (int) pr.getPrID())
+                                    .map(ghCommit -> ghCommit.getSha())
+                                    .collectList()
+                                    .flatMap(prCommitShas -> Mono.fromRunnable(() -> {
+                                        for (String sha : prCommitShas) {
+                                            if (sha != null && sha.length() >= 7) {
+                                                String shortSha = sha.substring(0, 7);
+
+                                                commitRepository.findByRepository_IdAndShortHash(repositoryId, shortSha)
+                                                        .ifPresent(commit -> {
+                                                            if (!commitPullRequestRepository.existsByCommit_IdAndPullRequest_PrID(
+                                                                    commit.getId(), pr.getPrID())) {
+                                                                CommitPullRequest cpr = CommitPullRequest.builder()
+                                                                        .commit(commit)
+                                                                        .pullRequest(pr)
+                                                                        .build();
+                                                                commitPullRequestRepository.save(cpr);
+                                                                totalLinked.getAndIncrement();
+                                                                log.debug("Linked commit {} to PR #{}", shortSha, pr.getPrID());
+                                                            }
+                                                        });
+                                            }
+                                        }
+                                        log.info("Linked commits to PR #{}", pr.getPrID());
+                                    }).subscribeOn(Schedulers.boundedElastic()))
+                                    .onErrorResume(e -> {
+                                        log.warn("Failed to link commits for PR #{}: {}", pr.getPrID(), e.getMessage());
+                                        return Mono.empty();
+                                    })
+                            , 20)
+                    .then()
+                    .block();
+
             log.info("Completed commit-PR linking for {}/{}, total links: {}", owner, repo, totalLinked);
         } catch (Exception e) {
             log.error("Error during commit-PR linking for {}/{}", owner, repo, e);

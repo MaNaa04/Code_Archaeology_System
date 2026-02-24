@@ -9,8 +9,11 @@ import com.codearcheology.repository.repository.RepositoryRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -35,8 +38,8 @@ public class EnrichmentService {
 
         Repository repoRef = repositoryRepository.getReferenceById(internalRepoId);
 
-        // Step 1: Fetch and save PRs
-        gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
+        // Step 1: Fetch and save all PRs
+        Mono<List<PullRequest>> prIngestion = gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
                 .map(dto -> PullRequest.builder()
                         .prID(dto.getNumber())
                         .repository(repoRef)
@@ -46,15 +49,15 @@ public class EnrichmentService {
                         .createdAt(dto.getCreatedAt())
                         .mergedAt(dto.getMergedAt())
                         .build())
-                .doOnNext(prRepository::save)
-                .subscribe(
-                        pr -> log.debug("Saved PR #{}", pr.getPrID()),
-                        error -> log.error("Error processing PR stream", error),
-                        () -> log.info("Completed PR ingestion for {}/{}", owner, repo)
-                );
+                .collectList()
+                .flatMap(prs -> Mono.fromCallable(() -> prRepository.saveAll(prs))
+                        .subscribeOn(Schedulers.boundedElastic()))
+                .doOnSuccess(prs -> log.info("Saved {} PRs for {}/{}", prs.size(), owner, repo))
+                .doOnError(error -> log.error("Error during PR ingestion for {}/{}: {}", owner, repo, error.getMessage()))
+                .onErrorReturn(List.of());
 
-        // Step 2: Fetch and save Issues
-        gitHubApiClient.fetchIssuesForRepo(owner, repo)
+        // Step 2: Fetch and save all Issues
+        Mono<List<Issue>> issueIngestion = gitHubApiClient.fetchIssuesForRepo(owner, repo)
                 .map(dto -> Issue.builder()
                         .issueId(dto.getNumber())
                         .repository(repoRef)
@@ -63,37 +66,26 @@ public class EnrichmentService {
                         .state(dto.getState())
                         .createdAt(dto.getCreatedAt())
                         .build())
-                .doOnNext(issueRepository::save)
-                .subscribe(
-                        issue -> log.debug("Saved Issue #{}", issue.getIssueId()),
-                        error -> log.error("Error processing Issue stream", error),
-                        () -> {
-                            log.info("Completed Issue ingestion for {}/{}", owner, repo);
-                            // Schedule async linking after a brief delay to ensure PRs/Issues are saved
-                            scheduleLinking(owner, repo, internalRepoId);
-                        }
-                );
-    }
+                .collectList()
+                .flatMap(issues -> Mono.fromCallable(() -> issueRepository.saveAll(issues))
+                        .subscribeOn(Schedulers.boundedElastic()))
+                .doOnSuccess(issues -> log.info("Saved {} issues for {}/{}", issues.size(), owner, repo))
+                .doOnError(error -> log.error("Error during Issue ingestion for {}/{}: {}", owner, repo, error.getMessage()))
+                .onErrorReturn(List.of());
 
-    /**
-     * Schedule async linking after enrichment is complete.
-     * Uses a small delay to ensure database saves are flushed.
-     */
-    private void scheduleLinking(String owner, String repo, Long repositoryId) {
-        new Thread(() -> {
-            try {
-                // Brief delay to ensure async saves complete
-                Thread.sleep(2000);
-                
-                // Link commits to issues
-                commitLinkingService.linkCommitsToIssues(repositoryId);
-                
-                // Link commits to PRs using GitHub API
-                commitLinkingService.linkCommitsToPullRequests(owner, repo, repositoryId);
-            } catch (Exception e) {
-                log.error("Error in scheduled linking for repository {}", repositoryId, e);
-            }
-        }).start();
+        // Step 3: Wait for BOTH to complete, then trigger linking — no Thread, no sleep
+        Mono.when(prIngestion, issueIngestion)
+                .then(Mono.fromRunnable(() -> {
+                    log.info("PR and Issue ingestion complete. Starting commit linking for {}/{}", owner, repo);
+                    commitLinkingService.linkCommitsToIssues(internalRepoId);
+                    commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId);
+                }))
+                .subscribeOn(Schedulers.boundedElastic())
+                .subscribe(
+                        null,
+                        error -> log.error("Error in enrichment pipeline for {}/{}: {}", owner, repo, error.getMessage()),
+                        () -> log.info("Enrichment pipeline completed successfully for {}/{}", owner, repo)
+                );
     }
 
     /**
