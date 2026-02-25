@@ -15,8 +15,14 @@ public class GitHubIssueDto {
     private String state;
 
     @JsonProperty("pull_request")
-    private Object pullRequest; // Used to filter out PRs from the Issues endpoint
+    private PullRequestInfo pullRequest;
 
+    @Data
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    public static class PullRequestInfo {
+        private String url;
+        private String html_url; // Used to filter out PRs from the Issues endpoint
+    }
     @JsonProperty("created_at")
     private ZonedDateTime createdAt;
 }

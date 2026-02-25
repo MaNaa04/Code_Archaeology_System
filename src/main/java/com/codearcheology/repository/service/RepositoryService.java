@@ -286,6 +286,12 @@ public class RepositoryService {
             log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
             log.info("====================================");
 
+            // 🔥 Trigger enrichment on refresh as well
+            String[] ownerRepo = extractOwnerAndRepo(repo.getUrl());
+            if (ownerRepo != null) {
+                enrichmentService.ingestRepositoryMetadata(ownerRepo[0], ownerRepo[1], repositoryId);
+            }
+
         } catch (Exception e) {
 
             repo.setStatus("FAILED");

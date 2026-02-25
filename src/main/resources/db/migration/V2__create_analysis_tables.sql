@@ -3,7 +3,7 @@
 CREATE TABLE IF NOT EXISTS pull_requests (
     pr_id BIGINT PRIMARY KEY,
     repository_id BIGINT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-    title VARCHAR(255),
+    title TEXT,
     body TEXT,
     state VARCHAR(50),
     created_at TIMESTAMP WITH TIME ZONE,
@@ -11,12 +11,14 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 );
 
 CREATE TABLE IF NOT EXISTS issues (
-    issue_id BIGINT PRIMARY KEY,
+    id BIGSERIAL PRIMARY KEY,
+    github_issue_number BIGINT NOT NULL,
     repository_id BIGINT NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
-    title VARCHAR(255),
+    title TEXT,
     body TEXT,
     state VARCHAR(50),
-    created_at TIMESTAMP WITH TIME ZONE
+    created_at TIMESTAMP WITH TIME ZONE,
+    CONSTRAINT uk_issues_repo_number UNIQUE (repository_id, github_issue_number)
 );
 
 -- Create indices to speed up queries when filtering by repository

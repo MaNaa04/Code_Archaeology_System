@@ -9,6 +9,6 @@ import java.util.List;
 @Repository
 public interface CommitIssueRepository extends JpaRepository<CommitIssue, Long> {
     List<CommitIssue> findByCommit_Id(Long commitId);
-    List<CommitIssue> findByIssue_IssueId(Long issueId);
-    boolean existsByCommit_IdAndIssue_IssueId(Long commitId, Long issueId);
+    List<CommitIssue> findByIssue_Id(Long issueId);
+    boolean existsByCommit_IdAndIssue_Id(Long commitId, Long issueId);
 }
