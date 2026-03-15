@@ -18,4 +18,9 @@ public interface IssueRepository extends JpaRepository<Issue, Long> {
      * unique.
      */
     Optional<Issue> findByRepository_IdAndIssueId(Long repositoryId, Long githubIssueNumber);
+
+    /**
+     * Total Issues stored for a repository — used for enrichment status tracking.
+     */
+    long countByRepository_Id(Long repositoryId);
 }

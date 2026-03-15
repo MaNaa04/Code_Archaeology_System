@@ -12,6 +12,7 @@ import org.springframework.web.reactive.function.client.WebClient;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
+import java.time.ZonedDateTime;
 import java.util.List;
 
 @Service
@@ -46,6 +47,47 @@ public class GitHubApiClient {
                 // GitHub returns PRs in the issues endpoint. Filter them out!
                 .filter(issue -> issue.getPullRequest() == null)
                 .doOnError(e -> log.error("Error fetching Issues for {}/{}: {}", owner, repo, e.getMessage()));
+    }
+
+    /**
+     * Fetches only issues updated after {@code sinceIsoTimestamp} (ISO-8601).
+     * GitHub's /issues endpoint natively supports the {@code since} query param,
+     * so we push the filtering entirely to the API — no extra pages fetched.
+     */
+    public Flux<GitHubIssueDto> fetchIssuesSince(String owner, String repo, String sinceIsoTimestamp) {
+        log.info("Fetching Issues for {}/{} updated since {}", owner, repo, sinceIsoTimestamp);
+        String initialUrl = String.format(
+                "/repos/%s/%s/issues?state=all&per_page=100&since=%s",
+                owner, repo, sinceIsoTimestamp);
+
+        return fetchPaginated(initialUrl, GitHubIssueDto.class)
+                .filter(issue -> issue.getPullRequest() == null)
+                .doOnError(e -> log.error("Error fetching Issues since {} for {}/{}: {}",
+                        sinceIsoTimestamp, owner, repo, e.getMessage()));
+    }
+
+    /**
+     * Fetches PRs updated after {@code sinceTime}.
+     * <p>
+     * GitHub's /pulls endpoint has <em>no</em> {@code since} parameter, so we:
+     * <ol>
+     * <li>Request pages sorted by {@code updated_at} descending (most recent
+     * first).</li>
+     * <li>Use {@code takeWhile} to short-circuit the stream the instant we hit a PR
+     * whose {@code updated_at} is on or before {@code sinceTime}.</li>
+     * </ol>
+     * This avoids fetching the entire PR history on every refresh cycle.
+     */
+    public Flux<GitHubPullRequestDto> fetchPullRequestsSince(String owner, String repo, ZonedDateTime sinceTime) {
+        log.info("Fetching PRs for {}/{} updated since {}", owner, repo, sinceTime);
+        String initialUrl = String.format(
+                "/repos/%s/%s/pulls?state=all&per_page=100&sort=updated&direction=desc",
+                owner, repo);
+
+        return fetchPaginated(initialUrl, GitHubPullRequestDto.class)
+                .takeWhile(pr -> pr.getUpdatedAt() != null && pr.getUpdatedAt().isAfter(sinceTime))
+                .doOnError(e -> log.error("Error fetching PRs since {} for {}/{}: {}",
+                        sinceTime, owner, repo, e.getMessage()));
     }
 
     public Flux<GitHubCommitDto> fetchPRCommits(String owner, String repo, int prNumber) {

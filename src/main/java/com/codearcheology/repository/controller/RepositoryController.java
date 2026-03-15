@@ -4,6 +4,7 @@ import com.codearcheology.repository.dto.CommitTimelineDTO;
 import com.codearcheology.repository.dto.ContributorDTO;
 import com.codearcheology.repository.service.CommitService;
 import com.codearcheology.repository.service.RepositoryService;
+import com.codearcheology.shared.dto.EnrichmentStatusDTO;
 import com.codearcheology.shared.dto.RepositoryDTO;
 import com.codearcheology.shared.dto.RepositoryHealthDTO;
 import com.codearcheology.shared.dto.RepositoryStatusDTO;
@@ -29,311 +30,187 @@ import java.util.Map;
 @RequiredArgsConstructor
 public class RepositoryController {
 
-    private final RepositoryService repositoryService;
-    private final CommitService commitService;
+        private final RepositoryService repositoryService;
+        private final CommitService commitService;
 
-    @Operation(
-            summary = "Start repository analysis",
-            description = "Starts asynchronous ingestion and analysis of a Git repository. " +
-                    "Returns immediately with status PROCESSING. Use /status endpoint to track progress.",
-            requestBody = @RequestBody(
-                    description = "Repository URL to analyze",
-                    required = true,
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = Map.class),
-                            examples = @ExampleObject(
-                                    name = "GitHub Repository",
-                                    value = "{ \"url\": \"https://github.com/username/repository.git\" }"
-                            )
-                    )
-            )
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Analysis started successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            examples = @ExampleObject(
-                                    value = "{ \"status\": \"PROCESSING\", \"message\": \"Repository analysis started\" }"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "400", description = "Invalid repository URL"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @PostMapping("/analyze")
-    public ResponseEntity<?> analyzeRepository(@org.springframework.web.bind.annotation.RequestBody Map<String, String> request) {
-        // ...existing code...
-        String repoUrl = request.get("url");
+        @Operation(summary = "Start repository analysis", description = "Starts asynchronous ingestion and analysis of a Git repository. "
+                        +
+                        "Returns immediately with status PROCESSING. Use /status endpoint to track progress.", requestBody = @RequestBody(description = "Repository URL to analyze", required = true, content = @Content(mediaType = "application/json", schema = @Schema(implementation = Map.class), examples = @ExampleObject(name = "GitHub Repository", value = "{ \"url\": \"https://github.com/username/repository.git\" }"))))
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Analysis started successfully", content = @Content(mediaType = "application/json", examples = @ExampleObject(value = "{ \"status\": \"PROCESSING\", \"message\": \"Repository analysis started\" }"))),
+                        @ApiResponse(responseCode = "400", description = "Invalid repository URL"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @PostMapping("/analyze")
+        public ResponseEntity<?> analyzeRepository(
+                        @org.springframework.web.bind.annotation.RequestBody Map<String, String> request) {
+                // ...existing code...
+                String repoUrl = request.get("url");
 
-        if (repoUrl == null || repoUrl.isBlank()) {
-            return ResponseEntity.badRequest()
-                    .body("Repository URL is required");
+                if (repoUrl == null || repoUrl.isBlank()) {
+                        return ResponseEntity.badRequest()
+                                        .body("Repository URL is required");
+                }
+
+                repositoryService.analyzeRepository(repoUrl);
+
+                return ResponseEntity.ok(
+                                Map.of(
+                                                "status", "PROCESSING",
+                                                "message", "Repository analysis started"));
         }
 
-        repositoryService.analyzeRepository(repoUrl);
+        @Operation(summary = "List all repositories", description = "Returns all repositories with their metadata including status, commit count, and timestamps")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "List of repositories retrieved successfully", content = @Content(mediaType = "application/json", schema = @Schema(implementation = RepositoryDTO.class))),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping
+        public ResponseEntity<List<RepositoryDTO>> getAllRepositories() {
+                // ...existing code...
+                return ResponseEntity.ok(
+                                repositoryService.getAllRepositories());
+        }
 
-        return ResponseEntity.ok(
-                Map.of(
-                        "status", "PROCESSING",
-                        "message", "Repository analysis started"
-                )
-        );
-    }
+        @Operation(summary = "Get repository by ID", description = "Returns detailed information about a specific repository including name, URL, status, and commit count")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Repository found", content = @Content(mediaType = "application/json", schema = @Schema(implementation = RepositoryDTO.class))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping("/{id}")
+        public ResponseEntity<RepositoryDTO> getRepositoryById(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                return ResponseEntity.ok(repositoryService.getRepositoryById(id));
+        }
 
-    @Operation(
-            summary = "List all repositories",
-            description = "Returns all repositories with their metadata including status, commit count, and timestamps"
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "List of repositories retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = RepositoryDTO.class)
-                    )
-            ),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping
-    public ResponseEntity<List<RepositoryDTO>> getAllRepositories() {
-        // ...existing code...
-        return ResponseEntity.ok(
-                repositoryService.getAllRepositories()
-        );
-    }
+        @Operation(summary = "Delete repository (database only)", description = "Deletes repository metadata from database. Note: Disk clone remains. Use /cleanup for full deletion.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Repository deleted successfully", content = @Content(mediaType = "application/json", examples = @ExampleObject(value = "{ \"status\": \"DELETED\", \"message\": \"Repository deleted successfully\" }"))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @DeleteMapping("/{id}")
+        public ResponseEntity<?> deleteRepository(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                repositoryService.deleteRepository(id);
 
-    @Operation(
-            summary = "Get repository by ID",
-            description = "Returns detailed information about a specific repository including name, URL, status, and commit count"
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Repository found",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = RepositoryDTO.class)
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}")
-    public ResponseEntity<RepositoryDTO> getRepositoryById(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        return ResponseEntity.ok(repositoryService.getRepositoryById(id));
-    }
+                return ResponseEntity.ok(
+                                Map.of(
+                                                "status", "DELETED",
+                                                "message", "Repository deleted successfully"));
+        }
 
-    @Operation(
-            summary = "Delete repository (database only)",
-            description = "Deletes repository metadata from database. Note: Disk clone remains. Use /cleanup for full deletion."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Repository deleted successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            examples = @ExampleObject(
-                                    value = "{ \"status\": \"DELETED\", \"message\": \"Repository deleted successfully\" }"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @DeleteMapping("/{id}")
-    public ResponseEntity<?> deleteRepository(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        repositoryService.deleteRepository(id);
+        @Operation(summary = "Get repository status", description = "Returns current processing status (PROCESSING, COMPLETED, FAILED, UPDATING)")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Status retrieved successfully", content = @Content(mediaType = "application/json", schema = @Schema(implementation = RepositoryStatusDTO.class))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping("/{id}/status")
+        public ResponseEntity<RepositoryStatusDTO> getRepositoryStatus(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                return ResponseEntity.ok(
+                                repositoryService.getRepositoryStatus(id));
+        }
 
-        return ResponseEntity.ok(
-                Map.of(
-                        "status", "DELETED",
-                        "message", "Repository deleted successfully"
-                )
-        );
-    }
+        @Operation(summary = "Refresh repository", description = "Updates repository with new commits incrementally. Only fetches commits added since last analysis.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Refresh started successfully", content = @Content(mediaType = "application/json", examples = @ExampleObject(value = "{ \"status\": \"UPDATING\", \"message\": \"Repository refresh started\" }"))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @PostMapping("/{id}/refresh")
+        public ResponseEntity<?> refreshRepository(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                repositoryService.refreshRepository(id);
 
-    @Operation(
-            summary = "Get repository status",
-            description = "Returns current processing status (PROCESSING, COMPLETED, FAILED, UPDATING)"
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Status retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = RepositoryStatusDTO.class)
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}/status")
-    public ResponseEntity<RepositoryStatusDTO> getRepositoryStatus(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id
-    ) {
-        // ...existing code...
-        return ResponseEntity.ok(
-                repositoryService.getRepositoryStatus(id)
-        );
-    }
+                return ResponseEntity.ok(
+                                Map.of(
+                                                "status", "UPDATING",
+                                                "message", "Repository refresh started"));
+        }
 
-    @Operation(
-            summary = "Refresh repository",
-            description = "Updates repository with new commits incrementally. Only fetches commits added since last analysis."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Refresh started successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            examples = @ExampleObject(
-                                    value = "{ \"status\": \"UPDATING\", \"message\": \"Repository refresh started\" }"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @PostMapping("/{id}/refresh")
-    public ResponseEntity<?> refreshRepository(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        repositoryService.refreshRepository(id);
+        @Operation(summary = "Get commit timeline", description = "Returns commit activity aggregated by month (YYYY-MM format). "
+                        +
+                        "Useful for visualizing development velocity and activity patterns.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Timeline retrieved successfully", content = @Content(mediaType = "application/json", schema = @Schema(implementation = CommitTimelineDTO.class), examples = @ExampleObject(value = "[{ \"period\": \"2024-01\", \"commitCount\": 124 }]"))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping("/{id}/timeline")
+        public ResponseEntity<List<CommitTimelineDTO>> getTimeline(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                return ResponseEntity.ok(commitService.getTimeline(id));
+        }
 
-        return ResponseEntity.ok(
-                Map.of(
-                        "status", "UPDATING",
-                        "message", "Repository refresh started"
-                )
-        );
-    }
+        @Operation(summary = "Get top contributors", description = "Returns developers ranked by commit count, ordered descending. "
+                        +
+                        "Useful for identifying code ownership and bus factor.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Contributors retrieved successfully", content = @Content(mediaType = "application/json", schema = @Schema(implementation = ContributorDTO.class), examples = @ExampleObject(value = "[{ \"authorName\": \"John Doe\", \"commitCount\": 532 }]"))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping("/{id}/contributors")
+        public ResponseEntity<List<ContributorDTO>> getContributors(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                return ResponseEntity.ok(commitService.getContributors(id));
+        }
 
-    @Operation(
-            summary = "Get commit timeline",
-            description = "Returns commit activity aggregated by month (YYYY-MM format). " +
-                    "Useful for visualizing development velocity and activity patterns."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Timeline retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = CommitTimelineDTO.class),
-                            examples = @ExampleObject(
-                                    value = "[{ \"period\": \"2024-01\", \"commitCount\": 124 }]"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}/timeline")
-    public ResponseEntity<List<CommitTimelineDTO>> getTimeline(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        return ResponseEntity.ok(commitService.getTimeline(id));
-    }
+        @Operation(summary = "Full cleanup (database + disk)", description = "Permanently deletes repository from database AND removes disk clone. This action cannot be undone.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Repository and disk clone deleted successfully", content = @Content(mediaType = "application/json", examples = @ExampleObject(value = "{ \"status\": \"DELETED\", \"message\": \"Repository and disk clone deleted successfully\" }"))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @DeleteMapping("/{id}/cleanup")
+        public ResponseEntity<?> cleanupRepository(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                repositoryService.cleanupRepository(id);
+                return ResponseEntity.ok(
+                                Map.of(
+                                                "status", "DELETED",
+                                                "message", "Repository and disk clone deleted successfully"));
+        }
 
-    @Operation(
-            summary = "Get top contributors",
-            description = "Returns developers ranked by commit count, ordered descending. " +
-                    "Useful for identifying code ownership and bus factor."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Contributors retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = ContributorDTO.class),
-                            examples = @ExampleObject(
-                                    value = "[{ \"authorName\": \"John Doe\", \"commitCount\": 532 }]"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}/contributors")
-    public ResponseEntity<List<ContributorDTO>> getContributors(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        return ResponseEntity.ok(commitService.getContributors(id));
-    }
+        @Operation(summary = "Get repository health metrics", description = "Returns comprehensive health information including total commits, files, contributors, "
+                        +
+                        "disk usage, average complexity, and last access timestamps. Useful for monitoring and maintenance.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Health metrics retrieved successfully", content = @Content(mediaType = "application/json", schema = @Schema(implementation = RepositoryHealthDTO.class))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping("/{id}/health")
+        public ResponseEntity<RepositoryHealthDTO> getRepositoryHealth(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                // ...existing code...
+                return ResponseEntity.ok(repositoryService.getRepositoryHealth(id));
+        }
 
-    @Operation(
-            summary = "Full cleanup (database + disk)",
-            description = "Permanently deletes repository from database AND removes disk clone. This action cannot be undone."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Repository and disk clone deleted successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            examples = @ExampleObject(
-                                    value = "{ \"status\": \"DELETED\", \"message\": \"Repository and disk clone deleted successfully\" }"
-                            )
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @DeleteMapping("/{id}/cleanup")
-    public ResponseEntity<?> cleanupRepository(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        repositoryService.cleanupRepository(id);
-        return ResponseEntity.ok(
-                Map.of(
-                        "status", "DELETED",
-                        "message", "Repository and disk clone deleted successfully"
-                )
-        );
-    }
-
-    @Operation(
-            summary = "Get repository health metrics",
-            description = "Returns comprehensive health information including total commits, files, contributors, " +
-                    "disk usage, average complexity, and last access timestamps. Useful for monitoring and maintenance."
-    )
-    @ApiResponses({
-            @ApiResponse(
-                    responseCode = "200",
-                    description = "Health metrics retrieved successfully",
-                    content = @Content(
-                            mediaType = "application/json",
-                            schema = @Schema(implementation = RepositoryHealthDTO.class)
-                    )
-            ),
-            @ApiResponse(responseCode = "404", description = "Repository not found"),
-            @ApiResponse(responseCode = "500", description = "Internal server error")
-    })
-    @GetMapping("/{id}/health")
-    public ResponseEntity<RepositoryHealthDTO> getRepositoryHealth(
-            @Parameter(description = "Repository ID", required = true, example = "1")
-            @PathVariable Long id) {
-        // ...existing code...
-        return ResponseEntity.ok(repositoryService.getRepositoryHealth(id));
-    }
+        @Operation(summary = "Get enrichment status", description = "Returns real-time enrichment progress for a repository: "
+                        +
+                        "status (PENDING / FETCHING_PRS / FETCHING_ISSUES / LINKING / COMPLETED / FAILED), " +
+                        "timestamps, and final PR / Issue counts. " +
+                        "Poll this endpoint every few seconds until enrichmentStatus == COMPLETED.")
+        @ApiResponses({
+                        @ApiResponse(responseCode = "200", description = "Enrichment status retrieved successfully", content = @Content(mediaType = "application/json", schema = @Schema(implementation = EnrichmentStatusDTO.class))),
+                        @ApiResponse(responseCode = "404", description = "Repository not found"),
+                        @ApiResponse(responseCode = "500", description = "Internal server error")
+        })
+        @GetMapping("/{id}/enrichment-status")
+        public ResponseEntity<EnrichmentStatusDTO> getEnrichmentStatus(
+                        @Parameter(description = "Repository ID", required = true, example = "1") @PathVariable Long id) {
+                return ResponseEntity.ok(repositoryService.getEnrichmentStatus(id));
+        }
 
 }
