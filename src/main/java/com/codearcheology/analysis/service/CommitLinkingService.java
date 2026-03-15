@@ -60,9 +60,9 @@ public class CommitLinkingService {
                 return;
             }
 
-            // Create a set of valid issue IDs for quick lookup
+            // Create a set of valid GitHub issue numbers for quick lookup
             Set<Long> validIssueIds = issues.stream()
-                    .map(Issue::getIssueId)
+                    .map(Issue::getIssueId) // getIssueId() = GitHub issue number (per-repo)
                     .collect(Collectors.toSet());
 
             int linkedCount = 0;
@@ -71,20 +71,21 @@ public class CommitLinkingService {
                 Set<Long> linkedIssueNumbers = extractIssueNumbers(commit.getCommitMessage());
 
                 for (Long issueNumber : linkedIssueNumbers) {
-                    // Only link if the issue exists in our database
+                    // Only link if the issue exists in our database for THIS repository
                     if (validIssueIds.contains(issueNumber)) {
-                        if (!commitIssueRepository.existsByCommit_IdAndIssue_IssueId(
-                                commit.getId(), issueNumber)) {
+                        // Look up by (repositoryId + GitHub issue number), not by surrogate PK
+                        Issue issue = issueRepository
+                                .findByRepository_IdAndIssueId(repositoryId, issueNumber)
+                                .orElse(null);
 
-                            Issue issue = issueRepository.findById(issueNumber).orElse(null);
-                            if (issue != null) {
-                                CommitIssue commitIssue = CommitIssue.builder()
-                                        .commit(commit)
-                                        .issue(issue)
-                                        .build();
-                                commitIssueRepository.save(commitIssue);
-                                linkedCount++;
-                            }
+                        if (issue != null && !commitIssueRepository
+                                .existsByCommit_IdAndIssue_Id(commit.getId(), issue.getId())) {
+                            CommitIssue commitIssue = CommitIssue.builder()
+                                    .commit(commit)
+                                    .issue(issue)
+                                    .build();
+                            commitIssueRepository.save(commitIssue);
+                            linkedCount++;
                         }
                     }
                 }
@@ -117,35 +118,35 @@ public class CommitLinkingService {
 
             Flux.fromIterable(prs)
                     .flatMap(pr -> gitHubApiClient.fetchPRCommits(owner, repo, (int) pr.getPrID())
-                                    .map(ghCommit -> ghCommit.getSha())
-                                    .collectList()
-                                    .flatMap(prCommitShas -> Mono.fromRunnable(() -> {
-                                        for (String sha : prCommitShas) {
-                                            if (sha != null && sha.length() >= 7) {
-                                                String shortSha = sha.substring(0, 7);
+                            .map(ghCommit -> ghCommit.getSha())
+                            .collectList()
+                            .flatMap(prCommitShas -> Mono.fromRunnable(() -> {
+                                for (String sha : prCommitShas) {
+                                    if (sha != null && sha.length() >= 7) {
+                                        String shortSha = sha.substring(0, 7);
 
-                                                commitRepository.findByRepository_IdAndShortHash(repositoryId, shortSha)
-                                                        .ifPresent(commit -> {
-                                                            if (!commitPullRequestRepository.existsByCommit_IdAndPullRequest_PrID(
+                                        commitRepository.findByRepository_IdAndShortHash(repositoryId, shortSha)
+                                                .ifPresent(commit -> {
+                                                    if (!commitPullRequestRepository
+                                                            .existsByCommit_IdAndPullRequest_PrID(
                                                                     commit.getId(), pr.getPrID())) {
-                                                                CommitPullRequest cpr = CommitPullRequest.builder()
-                                                                        .commit(commit)
-                                                                        .pullRequest(pr)
-                                                                        .build();
-                                                                commitPullRequestRepository.save(cpr);
-                                                                totalLinked.getAndIncrement();
-                                                                log.debug("Linked commit {} to PR #{}", shortSha, pr.getPrID());
-                                                            }
-                                                        });
-                                            }
-                                        }
-                                        log.info("Linked commits to PR #{}", pr.getPrID());
-                                    }).subscribeOn(Schedulers.boundedElastic()))
-                                    .onErrorResume(e -> {
-                                        log.warn("Failed to link commits for PR #{}: {}", pr.getPrID(), e.getMessage());
-                                        return Mono.empty();
-                                    })
-                            , 20)
+                                                        CommitPullRequest cpr = CommitPullRequest.builder()
+                                                                .commit(commit)
+                                                                .pullRequest(pr)
+                                                                .build();
+                                                        commitPullRequestRepository.save(cpr);
+                                                        totalLinked.getAndIncrement();
+                                                        log.debug("Linked commit {} to PR #{}", shortSha, pr.getPrID());
+                                                    }
+                                                });
+                                    }
+                                }
+                                log.info("Linked commits to PR #{}", pr.getPrID());
+                            }).subscribeOn(Schedulers.boundedElastic()))
+                            .onErrorResume(e -> {
+                                log.warn("Failed to link commits for PR #{}: {}", pr.getPrID(), e.getMessage());
+                                return Mono.empty();
+                            }), 20)
                     .then()
                     .block();
 
@@ -160,7 +161,8 @@ public class CommitLinkingService {
      */
     public Set<Long> extractIssueNumbers(String commitMessage) {
         Set<Long> linkedIssues = new HashSet<>();
-        if (commitMessage == null) return linkedIssues;
+        if (commitMessage == null)
+            return linkedIssues;
 
         Matcher matcher = CLOSE_KEYWORD_PATTERN.matcher(commitMessage);
         while (matcher.find()) {
@@ -178,7 +180,8 @@ public class CommitLinkingService {
      */
     public Set<Long> extractPRNumbers(String commitMessage) {
         Set<Long> linkedPRs = new HashSet<>();
-        if (commitMessage == null) return linkedPRs;
+        if (commitMessage == null)
+            return linkedPRs;
 
         Matcher matcher = MERGE_PR_PATTERN.matcher(commitMessage);
         while (matcher.find()) {

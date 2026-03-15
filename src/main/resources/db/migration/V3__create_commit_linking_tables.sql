@@ -2,7 +2,7 @@
 CREATE TABLE IF NOT EXISTS commit_issues (
     id BIGSERIAL PRIMARY KEY,
     commit_id BIGINT NOT NULL REFERENCES commits(id) ON DELETE CASCADE,
-    issue_id BIGINT NOT NULL REFERENCES issues(issue_id) ON DELETE CASCADE,
+    issue_id BIGINT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (commit_id, issue_id)
 );

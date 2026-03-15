@@ -1,5 +1,6 @@
 package com.codearcheology.repository.entity;
 
+import com.codearcheology.analysis.enums.EnrichmentStatus;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
@@ -40,10 +41,29 @@ public class Repository {
     @Column(name = "last_analyzed_at")
     private LocalDateTime lastAnalyzedAt;
 
-
     @Column(name = "last_accessed_at")
     private LocalDateTime lastAccessedAt;
 
+    @Column(name = "last_metadata_sync")
+    private LocalDateTime lastMetadataSync;
+
+    // ── Enrichment tracking (A2.3) ─────────────────────────────────────────────
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "enrichment_status", length = 50)
+    private EnrichmentStatus enrichmentStatus = EnrichmentStatus.PENDING;
+
+    @Column(name = "enrichment_started_at")
+    private LocalDateTime enrichmentStartedAt;
+
+    @Column(name = "enrichment_completed_at")
+    private LocalDateTime enrichmentCompletedAt;
+
+    @Column(name = "pr_count")
+    private Integer prCount = 0;
+
+    @Column(name = "issue_count")
+    private Integer issueCount = 0;
 
     @PrePersist
     protected void onCreate() {

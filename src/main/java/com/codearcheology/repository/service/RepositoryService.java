@@ -7,6 +7,7 @@ import com.codearcheology.repository.repository.CommitFileChangeRepository;
 import com.codearcheology.repository.repository.CommitRepository;
 import com.codearcheology.repository.repository.FileRepository;
 import com.codearcheology.repository.repository.RepositoryRepository;
+import com.codearcheology.shared.dto.EnrichmentStatusDTO;
 import com.codearcheology.shared.dto.RepositoryDTO;
 import com.codearcheology.shared.dto.RepositoryHealthDTO;
 import com.codearcheology.shared.dto.RepositoryStatusDTO;
@@ -107,8 +108,7 @@ public class RepositoryService {
             log.info("Clone path saved: {}", clonePath);
 
             // 🔥 4️⃣ Update commit count
-            long totalCommits =
-                    commitRepository.countByRepositoryId(repo.getId());
+            long totalCommits = commitRepository.countByRepositoryId(repo.getId());
 
             long endTime = System.currentTimeMillis();
             long durationMs = endTime - startTime;
@@ -169,7 +169,7 @@ public class RepositoryService {
             String path = url.replace("https://github.com/", "").replace(".git", "");
             String[] parts = path.split("/");
             if (parts.length >= 2) {
-                return new String[]{parts[0], parts[1]};
+                return new String[] { parts[0], parts[1] };
             }
         } catch (Exception e) {
             log.warn("Failed to extract owner/repo from URL: {}", url);
@@ -192,16 +192,52 @@ public class RepositoryService {
         dto.setName(repository.getName());
         dto.setStatus(repository.getStatus());
         dto.setTotalCommits(repository.getTotalCommits());
+        dto.setEnrichmentStatus(repository.getEnrichmentStatus());
+        dto.setPrCount(repository.getPrCount());
+        dto.setIssueCount(repository.getIssueCount());
 
         return dto;
+    }
+
+    /**
+     * Returns a rich enrichment-status snapshot for a single repository.
+     * Intended for the polling endpoint GET
+     * /api/repositories/{id}/enrichment-status.
+     */
+    public EnrichmentStatusDTO getEnrichmentStatus(Long id) {
+
+        Repository repository = repositoryRepository.findById(id)
+                .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
+
+        String message = switch (repository.getEnrichmentStatus() != null
+                ? repository.getEnrichmentStatus()
+                : com.codearcheology.analysis.enums.EnrichmentStatus.PENDING) {
+            case PENDING -> "Enrichment has not started yet. Waiting for Git ingestion to complete.";
+            case FETCHING_PRS -> "Fetching Pull Requests from GitHub API...";
+            case FETCHING_ISSUES -> "Pull Requests saved. Now fetching Issues from GitHub API...";
+            case LINKING -> "PRs and Issues saved. Running commit-to-PR/Issue linking...";
+            case COMPLETED -> String.format("Enrichment complete. %d PRs and %d Issues indexed.",
+                    repository.getPrCount() != null ? repository.getPrCount() : 0,
+                    repository.getIssueCount() != null ? repository.getIssueCount() : 0);
+            case FAILED -> "Enrichment encountered an error. Check application logs for details.";
+        };
+
+        return EnrichmentStatusDTO.builder()
+                .repositoryId(repository.getId())
+                .repositoryName(repository.getName())
+                .enrichmentStatus(repository.getEnrichmentStatus())
+                .enrichmentStartedAt(repository.getEnrichmentStartedAt())
+                .enrichmentCompletedAt(repository.getEnrichmentCompletedAt())
+                .prCount(repository.getPrCount() != null ? repository.getPrCount() : 0)
+                .issueCount(repository.getIssueCount() != null ? repository.getIssueCount() : 0)
+                .message(message)
+                .build();
     }
 
     public RepositoryStatusDTO getRepositoryStatus(Long id) {
 
         Repository repository = repositoryRepository.findById(id)
-                .orElseThrow(() ->
-                        new RuntimeException("Repository not found with id: " + id)
-                );
+                .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
 
         RepositoryStatusDTO dto = new RepositoryStatusDTO();
         dto.setId(repository.getId());
@@ -211,13 +247,10 @@ public class RepositoryService {
         return dto;
     }
 
-
     public RepositoryDTO getRepositoryById(Long id) {
 
         Repository repository = repositoryRepository.findById(id)
-                .orElseThrow(() ->
-                        new RuntimeException("Repository not found with id: " + id)
-                );
+                .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
 
         return mapToDTO(repository);
     }
@@ -225,9 +258,7 @@ public class RepositoryService {
     public void deleteRepository(Long id) {
 
         Repository repository = repositoryRepository.findById(id)
-                .orElseThrow(() ->
-                        new RuntimeException("Repository not found with id: " + id)
-                );
+                .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
 
         repositoryRepository.delete(repository);
 
@@ -252,9 +283,19 @@ public class RepositoryService {
         long startTime = System.currentTimeMillis();
 
         try {
+            // 🔥 Step 1: Capture the old sync time BEFORE anything runs
+            LocalDateTime lastSync = repo.getLastMetadataSync();
+            if (lastSync == null) {
+                // First-time delta — fall back to when we originally cloned the repo
+                lastSync = repo.getCreatedAt();
+                log.info("No previous metadata sync found for {}. Falling back to createdAt: {}", repoName, lastSync);
+            }
+
+            // 🔥 Step 2 & 3: Run Git ingestion (JGit) and save new commits
             gitIngestionService.processRepository(repo.getUrl(), repositoryId);
 
-            // 🔥 Ensure clone path is saved (in case it wasn't set during initial ingestion)
+            // 🔥 Ensure clone path is saved (in case it wasn't set during initial
+            // ingestion)
             if (repo.getClonePath() == null || repo.getClonePath().isEmpty()) {
                 String clonePath = storageConfig.getPath() + "/repo-" + repositoryId;
                 repo.setClonePath(clonePath);
@@ -273,6 +314,10 @@ public class RepositoryService {
 
             repo.setTotalCommits((int) totalCommits);
             repo.setStatus("COMPLETED");
+
+            // 🔥 Step 8: Update lastMetadataSync NOW (before the GitHub API call)
+            // so the window for the NEXT refresh starts from this moment.
+            repo.setLastMetadataSync(LocalDateTime.now());
             repo.setLastAnalyzedAt(LocalDateTime.now());
             repo.setLastAccessedAt(LocalDateTime.now());
             repo.setUpdatedAt(LocalDateTime.now());
@@ -285,6 +330,12 @@ public class RepositoryService {
             log.info("Time taken: {} seconds", String.format("%.2f", durationSeconds));
             log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
             log.info("====================================");
+
+            // 🔥 Steps 4-7: Trigger DELTA enrichment (PRs & Issues updated since lastSync)
+            String[] ownerRepo = extractOwnerAndRepo(repo.getUrl());
+            if (ownerRepo != null) {
+                enrichmentService.refreshEnrich(ownerRepo[0], ownerRepo[1], repositoryId, lastSync);
+            }
 
         } catch (Exception e) {
 
@@ -386,7 +437,8 @@ public class RepositoryService {
     }
 
     private String formatBytes(long bytes) {
-        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024)
+            return bytes + " B";
         int exp = (int) (Math.log(bytes) / Math.log(1024));
         String pre = "KMGTPE".charAt(exp - 1) + "";
         return String.format("%.2f %sB", bytes / Math.pow(1024, exp), pre);

@@ -2,6 +2,7 @@ package com.codearcheology.analysis.service;
 
 import com.codearcheology.analysis.entity.Issue;
 import com.codearcheology.analysis.entity.PullRequest;
+import com.codearcheology.analysis.enums.EnrichmentStatus;
 import com.codearcheology.analysis.repository.IssueRepository;
 import com.codearcheology.analysis.repository.PullRequestRepository;
 import com.codearcheology.repository.entity.Repository;
@@ -12,6 +13,10 @@ import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -23,84 +28,277 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class EnrichmentService {
 
-    private final GitHubApiClient gitHubApiClient;
-    private final PullRequestRepository prRepository;
-    private final IssueRepository issueRepository;
-    private final RepositoryRepository repositoryRepository;
-    private final CommitLinkingService commitLinkingService;
+        private final GitHubApiClient gitHubApiClient;
+        private final PullRequestRepository prRepository;
+        private final IssueRepository issueRepository;
+        private final RepositoryRepository repositoryRepository;
+        private final CommitLinkingService commitLinkingService;
 
-    // Extended regex patterns for comprehensive issue detection
-    private static final Pattern ISSUE_PATTERN = Pattern.compile(
-            "(?i)(?:closes?|resolves?|fixes?|addresses?|refs?|references?|see)\\s+#(\\d+)");
+        // Extended regex patterns for comprehensive issue detection
+        private static final Pattern ISSUE_PATTERN = Pattern.compile(
+                        "(?i)(?:closes?|resolves?|fixes?|addresses?|refs?|references?|see)\\s+#(\\d+)");
 
-    public void ingestRepositoryMetadata(String owner, String repo, Long internalRepoId) {
-        log.info("Starting enrichment extraction for {}/{}", owner, repo);
+        // ─────────────────────────────────────────────────────────────────────────
+        // Private helper — atomically update enrichment status in DB
+        // ─────────────────────────────────────────────────────────────────────────
 
-        Repository repoRef = repositoryRepository.getReferenceById(internalRepoId);
-
-        // Step 1: Fetch and save all PRs
-        Mono<List<PullRequest>> prIngestion = gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
-                .map(dto -> PullRequest.builder()
-                        .prID(dto.getNumber())
-                        .repository(repoRef)
-                        .title(dto.getTitle())
-                        .body(dto.getBody())
-                        .state(dto.getState())
-                        .createdAt(dto.getCreatedAt())
-                        .mergedAt(dto.getMergedAt())
-                        .build())
-                .collectList()
-                .flatMap(prs -> Mono.fromCallable(() -> prRepository.saveAll(prs))
-                        .subscribeOn(Schedulers.boundedElastic()))
-                .doOnSuccess(prs -> log.info("Saved {} PRs for {}/{}", prs.size(), owner, repo))
-                .doOnError(error -> log.error("Error during PR ingestion for {}/{}: {}", owner, repo, error.getMessage()))
-                .onErrorReturn(List.of());
-
-        // Step 2: Fetch and save all Issues
-        Mono<List<Issue>> issueIngestion = gitHubApiClient.fetchIssuesForRepo(owner, repo)
-                .map(dto -> Issue.builder()
-                        .issueId(dto.getNumber())
-                        .repository(repoRef)
-                        .title(dto.getTitle())
-                        .body(dto.getBody())
-                        .state(dto.getState())
-                        .createdAt(dto.getCreatedAt())
-                        .build())
-                .collectList()
-                .flatMap(issues -> Mono.fromCallable(() -> issueRepository.saveAll(issues))
-                        .subscribeOn(Schedulers.boundedElastic()))
-                .doOnSuccess(issues -> log.info("Saved {} issues for {}/{}", issues.size(), owner, repo))
-                .doOnError(error -> log.error("Error during Issue ingestion for {}/{}: {}", owner, repo, error.getMessage()))
-                .onErrorReturn(List.of());
-
-        // Step 3: Wait for BOTH to complete, then trigger linking — no Thread, no sleep
-        Mono.when(prIngestion, issueIngestion)
-                .then(Mono.fromRunnable(() -> {
-                    log.info("PR and Issue ingestion complete. Starting commit linking for {}/{}", owner, repo);
-                    commitLinkingService.linkCommitsToIssues(internalRepoId);
-                    commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId);
-                }))
-                .subscribeOn(Schedulers.boundedElastic())
-                .subscribe(
-                        null,
-                        error -> log.error("Error in enrichment pipeline for {}/{}: {}", owner, repo, error.getMessage()),
-                        () -> log.info("Enrichment pipeline completed successfully for {}/{}", owner, repo)
-                );
-    }
-
-    /**
-     * Exposes a utility for Developer A's commit pipeline.
-     * When Developer A parses a raw commit message, they can call this to extract the Issue IDs
-     * and establish the @ManyToMany database relationship.
-     */
-    public Set<Long> extractLinkedIssueNumbers(String commitMessage) {
-        Set<Long> linkedIssues = new HashSet<>();
-        if (commitMessage == null) return linkedIssues;
-
-        Matcher matcher = ISSUE_PATTERN.matcher(commitMessage);
-        while (matcher.find()) {
-            linkedIssues.add(Long.parseLong(matcher.group(1)));
+        /**
+         * Persists an enrichment status transition.
+         * Safe to call from any thread (boundedElastic-friendly).
+         */
+        private void setEnrichmentStatus(Long repoId, EnrichmentStatus status) {
+                try {
+                        Repository r = repositoryRepository.findById(repoId).orElseThrow();
+                        r.setEnrichmentStatus(status);
+                        if (status == EnrichmentStatus.FETCHING_PRS) {
+                                r.setEnrichmentStartedAt(LocalDateTime.now());
+                                r.setEnrichmentCompletedAt(null); // clear any stale value from previous run
+                        } else if (status == EnrichmentStatus.COMPLETED || status == EnrichmentStatus.FAILED) {
+                                r.setEnrichmentCompletedAt(LocalDateTime.now());
+                        }
+                        repositoryRepository.save(r);
+                        log.info("[EnrichmentStatus] repo={} → {}", repoId, status);
+                } catch (Exception e) {
+                        log.error("[EnrichmentStatus] Failed to persist status {} for repo {}: {}", status, repoId,
+                                        e.getMessage());
+                }
         }
-        return linkedIssues;
-    }
+
+        /**
+         * Atomically increments the stored PR / Issue counts.
+         * Called once each phase completes so the polling client sees live progress.
+         */
+        private void updateCounts(Long repoId, int prCount, int issueCount) {
+                try {
+                        Repository r = repositoryRepository.findById(repoId).orElseThrow();
+                        r.setPrCount(prCount);
+                        r.setIssueCount(issueCount);
+                        repositoryRepository.save(r);
+                } catch (Exception e) {
+                        log.error("[EnrichmentStatus] Failed to update counts for repo {}: {}", repoId, e.getMessage());
+                }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────────
+        // PHASE 1 — Full ingestion (first-time clone)
+        // ─────────────────────────────────────────────────────────────────────────
+
+        public void ingestRepositoryMetadata(String owner, String repo, Long internalRepoId) {
+                log.info("Starting enrichment extraction for {}/{}", owner, repo);
+
+                Repository repoRef = repositoryRepository.getReferenceById(internalRepoId);
+
+                // ── Status: FETCHING_PRS ──────────────────────────────────────────────
+                setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
+
+                // Step 1: Fetch and save all PRs
+                Mono<List<PullRequest>> prIngestion = gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
+                                .map(dto -> PullRequest.builder()
+                                                .prID(dto.getNumber())
+                                                .repository(repoRef)
+                                                .title(dto.getTitle())
+                                                .body(dto.getBody())
+                                                .state(dto.getState())
+                                                .createdAt(dto.getCreatedAt())
+                                                .mergedAt(dto.getMergedAt())
+                                                .build())
+                                .collectList()
+                                .flatMap(prs -> Mono.fromCallable(() -> prRepository.saveAll(prs))
+                                                .subscribeOn(Schedulers.boundedElastic()))
+                                .doOnSuccess(prs -> {
+                                        log.info("Saved {} PRs for {}/{}", prs.size(), owner, repo);
+                                        // ── Status: FETCHING_ISSUES ───────────────────────────────────────
+                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
+                                        // Live PR count visible while issues are still loading
+                                        updateCounts(internalRepoId, prs.size(),
+                                                        (int) issueRepository.countByRepository_Id(internalRepoId));
+                                })
+                                .doOnError(error -> log.error("Error during PR ingestion for {}/{}", owner, repo,
+                                                error))
+                                .onErrorReturn(List.of());
+
+                // Step 2: Fetch and save all Issues
+                Mono<List<Issue>> issueIngestion = gitHubApiClient.fetchIssuesForRepo(owner, repo)
+                                .map(dto -> Issue.builder()
+                                                .issueId(dto.getNumber())
+                                                .repository(repoRef)
+                                                .title(dto.getTitle())
+                                                .body(dto.getBody())
+                                                .state(dto.getState())
+                                                .createdAt(dto.getCreatedAt())
+                                                .build())
+                                .collectList()
+                                .flatMap(issues -> Mono.fromCallable(() -> issueRepository.saveAll(issues))
+                                                .subscribeOn(Schedulers.boundedElastic()))
+                                .doOnSuccess(issues -> log.info("Saved {} issues for {}/{}", issues.size(), owner,
+                                                repo))
+                                .doOnError(error -> log.error("Error during Issue ingestion for {}/{}", owner, repo,
+                                                error))
+                                .onErrorReturn(List.of());
+
+                // Step 3: Wait for BOTH to complete, then trigger linking — no Thread, no sleep
+                Mono.when(prIngestion, issueIngestion)
+                                .then(Mono.fromRunnable(() -> {
+                                        // ── Status: LINKING ──────────────────────────────────────────────
+                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
+                                        log.info("PR and Issue ingestion complete. Starting commit linking for {}/{}",
+                                                        owner, repo);
+                                        commitLinkingService.linkCommitsToIssues(internalRepoId);
+                                        commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId);
+
+                                        // ── Final counts + Status: COMPLETED ────────────────────────────
+                                        int finalPrCount = (int) prRepository.countByRepository_Id(internalRepoId);
+                                        int finalIssueCount = (int) issueRepository
+                                                        .countByRepository_Id(internalRepoId);
+                                        updateCounts(internalRepoId, finalPrCount, finalIssueCount);
+                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.COMPLETED);
+                                }))
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .subscribe(
+                                                null,
+                                                error -> {
+                                                        log.error("Error in enrichment pipeline for {}/{}: {}", owner,
+                                                                        repo, error.getMessage());
+                                                        // ── Status: FAILED ───────────────────────────────────────────
+                                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
+                                                },
+                                                () -> log.info("Enrichment pipeline completed successfully for {}/{}",
+                                                                owner, repo));
+        }
+
+        // ─────────────────────────────────────────────────────────────────────────
+        // PHASE 2 — Delta enrichment (refresh — Steps 4-7)
+        // ─────────────────────────────────────────────────────────────────────────
+
+        /**
+         * Fetches only PRs and Issues that were updated *after* {@code lastSync}
+         * (Step 5 of the 8-step flow), upserts them into the DB (Step 6), then
+         * re-runs commit linking for the repository (Step 7).
+         *
+         * <p>
+         * This method is fire-and-forget: it subscribes on a bounded-elastic
+         * thread and never blocks the caller. All errors are caught and logged so
+         * they cannot crash the refresh pipeline.
+         *
+         * @param owner          GitHub repository owner (e.g. "octocat")
+         * @param repo           GitHub repository name (e.g. "Hello-World")
+         * @param internalRepoId Our internal DB id for the repository
+         * @param lastSync       The timestamp captured at the START of the refresh
+         *                       (before Git ingestion), used as the "since" window
+         */
+        public void refreshEnrich(String owner, String repo, Long internalRepoId, LocalDateTime lastSync) {
+                log.info("Starting DELTA enrichment for {}/{} since {}", owner, repo, lastSync);
+
+                Repository repoRef = repositoryRepository.getReferenceById(internalRepoId);
+
+                // Convert lastSync to UTC ISO-8601 for GitHub's ?since= query param
+                ZonedDateTime sinceZdt = lastSync.atZone(ZoneOffset.UTC);
+                String sinceIso = sinceZdt.format(DateTimeFormatter.ISO_INSTANT);
+
+                // ── Status: FETCHING_PRS ──────────────────────────────────────────────
+                setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
+
+                // ── Step 5a: Fetch delta PRs ──────────────────────────────────────────
+                Mono<Integer> prDelta = gitHubApiClient.fetchPullRequestsSince(owner, repo, sinceZdt)
+                                .flatMap(dto -> Mono.fromCallable(() -> {
+                                        // Upsert: update if exists, insert if new
+                                        PullRequest pr = prRepository
+                                                        .findByPrIDAndRepository_Id(dto.getNumber(), internalRepoId)
+                                                        .orElseGet(() -> PullRequest.builder()
+                                                                        .prID(dto.getNumber())
+                                                                        .repository(repoRef)
+                                                                        .build());
+                                        pr.setTitle(dto.getTitle());
+                                        pr.setBody(dto.getBody());
+                                        pr.setState(dto.getState());
+                                        pr.setCreatedAt(dto.getCreatedAt());
+                                        pr.setMergedAt(dto.getMergedAt());
+                                        return prRepository.save(pr);
+                                }).subscribeOn(Schedulers.boundedElastic()))
+                                .count()
+                                .map(Long::intValue)
+                                .doOnSuccess(count -> {
+                                        log.info("Delta PR upsert: {} PRs processed for {}/{}", count, owner, repo);
+                                        // ── Status: FETCHING_ISSUES ───────────────────────────────────────
+                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
+                                        // Update running PR count so polling clients see live data
+                                        updateCounts(internalRepoId,
+                                                        (int) prRepository.countByRepository_Id(internalRepoId),
+                                                        (int) issueRepository.countByRepository_Id(internalRepoId));
+                                })
+                                .doOnError(e -> log.error("Error during delta PR fetch for {}/{}: {}",
+                                                owner, repo, e.getMessage()))
+                                .onErrorReturn(0);
+
+                // ── Step 5b: Fetch delta Issues ────────────────────────────────────────
+                Mono<Integer> issueDelta = gitHubApiClient.fetchIssuesSince(owner, repo, sinceIso)
+                                .flatMap(dto -> Mono.fromCallable(() -> {
+                                        // Upsert: update if exists, insert if new
+                                        Issue issue = issueRepository
+                                                        .findByRepository_IdAndIssueId(internalRepoId, dto.getNumber())
+                                                        .orElseGet(() -> Issue.builder()
+                                                                        .issueId(dto.getNumber())
+                                                                        .repository(repoRef)
+                                                                        .build());
+                                        issue.setTitle(dto.getTitle());
+                                        issue.setBody(dto.getBody());
+                                        issue.setState(dto.getState());
+                                        issue.setCreatedAt(dto.getCreatedAt());
+                                        return issueRepository.save(issue);
+                                }).subscribeOn(Schedulers.boundedElastic()))
+                                .count()
+                                .map(Long::intValue)
+                                .doOnSuccess(count -> log.info("Delta Issue upsert: {} issues processed for {}/{}",
+                                                count, owner, repo))
+                                .doOnError(e -> log.error("Error during delta Issue fetch for {}/{}: {}",
+                                                owner, repo, e.getMessage()))
+                                .onErrorReturn(0);
+
+                // ── Steps 6 & 7: Wait for both fetches, then re-link commits ──────────
+                Mono.when(prDelta, issueDelta)
+                                .then(Mono.fromRunnable(() -> {
+                                        // ── Status: LINKING ──────────────────────────────────────────────
+                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
+                                        log.info("Delta PR/Issue save complete. Re-linking commits for {}/{}", owner,
+                                                        repo);
+                                        commitLinkingService.linkCommitsToIssues(internalRepoId);
+                                        commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId);
+
+                                        // ── Final counts + Status: COMPLETED ────────────────────────────
+                                        int finalPrCount = (int) prRepository.countByRepository_Id(internalRepoId);
+                                        int finalIssueCount = (int) issueRepository
+                                                        .countByRepository_Id(internalRepoId);
+                                        updateCounts(internalRepoId, finalPrCount, finalIssueCount);
+                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.COMPLETED);
+                                }))
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .subscribe(
+                                                null,
+                                                error -> {
+                                                        log.error("Error in delta enrichment pipeline for {}/{}: {}",
+                                                                        owner, repo, error.getMessage());
+                                                        // ── Status: FAILED ───────────────────────────────────────────
+                                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
+                                                },
+                                                () -> log.info(
+                                                                "Delta enrichment pipeline completed successfully for {}/{}",
+                                                                owner, repo));
+        }
+
+        /**
+         * Exposes a utility for Developer A's commit pipeline.
+         * When Developer A parses a raw commit message, they can call this to extract
+         * the Issue IDs and establish the @ManyToMany database relationship.
+         */
+        public Set<Long> extractLinkedIssueNumbers(String commitMessage) {
+                Set<Long> linkedIssues = new HashSet<>();
+                if (commitMessage == null)
+                        return linkedIssues;
+
+                Matcher matcher = ISSUE_PATTERN.matcher(commitMessage);
+                while (matcher.find()) {
+                        linkedIssues.add(Long.parseLong(matcher.group(1)));
+                }
+                return linkedIssues;
+        }
 }

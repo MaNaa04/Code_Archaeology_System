@@ -76,7 +76,10 @@ public class GitIngestionService {
             log.info("Opening existing repository at {}", repoDir);
 
             try {
-                return Git.open(repoFolder);
+                Git git = Git.open(repoFolder);
+                log.info("Fetching latest changes from remote...");
+                git.fetch().call(); // 🔥 This pulls the new 9th commit down from GitHub!
+                return git;
             } catch (Exception e) {
                 // 🔥 Self-healing: Corrupted repo detected, delete and reclone
                 log.warn("Corrupted repo detected at {}. Recloning...", repoDir);

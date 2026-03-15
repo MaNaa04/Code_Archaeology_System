@@ -8,7 +8,8 @@ import java.time.ZonedDateTime;
 @Data
 @JsonIgnoreProperties(ignoreUnknown = true)
 /*
-The @JsonIgnoreProperties(ignoreUnknown = true) annotation prevents Jackson from crashing when it sees fields you haven't mapped.
+ * The @JsonIgnoreProperties(ignoreUnknown = true) annotation prevents Jackson
+ * from crashing when it sees fields you haven't mapped.
  */
 public class GitHubPullRequestDto {
 
@@ -23,5 +24,8 @@ public class GitHubPullRequestDto {
 
     @JsonProperty("merged_at")
     private ZonedDateTime mergedAt;
+
+    @JsonProperty("updated_at")
+    private ZonedDateTime updatedAt;
 
 }

@@ -66,8 +66,11 @@ logging:
     org.hibernate: INFO
     org.hibernate.SQL: ERROR
     org.hibernate.type.descriptor.sql: ERROR
+    root: INFO
   pattern:
     console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"
+  file:
+    name: logs/code-archaeology.txt
 
 repo:
   storage:
