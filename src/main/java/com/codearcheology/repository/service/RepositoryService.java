@@ -38,6 +38,8 @@ public class RepositoryService {
     private final StorageConfig storageConfig;
     private final EnrichmentService enrichmentService;
 
+    private final DiffBackfillJob diffBackfillJob;
+
     @Async("taskExecutor")
     public void analyzeRepository(String repoUrl) {
 
@@ -101,11 +103,15 @@ public class RepositoryService {
             // 🔥 3️⃣ Trigger ingestion
             gitIngestionService.processRepository(repoUrl, repo.getId());
 
+
+
             // 🔥 Save clone path to database
             String clonePath = storageConfig.getPath() + "/repo-" + repo.getId();
             repo.setClonePath(clonePath);
             repositoryRepository.save(repo);
             log.info("Clone path saved: {}", clonePath);
+
+
 
             // 🔥 4️⃣ Update commit count
             long totalCommits = commitRepository.countByRepositoryId(repo.getId());
@@ -125,6 +131,9 @@ public class RepositoryService {
             repo.setUpdatedAt(LocalDateTime.now());
 
             repositoryRepository.save(repo);
+
+            // 🔥 NEW: Trigger the background diff math instantly!
+            diffBackfillJob.triggerBackgroundProcessing();
 
             log.info("====================================");
             log.info("Analysis completed for {}", repoName);
@@ -294,6 +303,8 @@ public class RepositoryService {
             // 🔥 Step 2 & 3: Run Git ingestion (JGit) and save new commits
             gitIngestionService.processRepository(repo.getUrl(), repositoryId);
 
+
+
             // 🔥 Ensure clone path is saved (in case it wasn't set during initial
             // ingestion)
             if (repo.getClonePath() == null || repo.getClonePath().isEmpty()) {
@@ -323,6 +334,9 @@ public class RepositoryService {
             repo.setUpdatedAt(LocalDateTime.now());
 
             repositoryRepository.save(repo);
+
+            // 🔥 NEW: Trigger the background diff math for any newly fetched commits!
+            diffBackfillJob.triggerBackgroundProcessing();
 
             log.info("====================================");
             log.info("Refresh completed for {}", repoName);

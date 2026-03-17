@@ -44,4 +44,7 @@ public class CommitFileChange {
 
     @Column(name = "created_at")
     private LocalDateTime createdAt;
+
+    @Column(name = "diff_computed", nullable = false)
+    private Boolean diffComputed = false;
 }
