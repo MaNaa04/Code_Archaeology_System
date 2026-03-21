@@ -38,14 +38,21 @@ public class FileChangeBatchService {
 
         for (CommitFileChange change : changes) {
 
+            // Resolve the actual file path (for DELETES, newPath is /dev/null, so we must use oldPath)
+            String targetPath = "DELETE".equals(change.getChangeType()) ? change.getOldPath() : change.getNewPath();
+
+            if ("/dev/null".equals(targetPath)) {
+                continue;
+            }
+
             // 🔥 Check cache instead of DB query
-            FileEntity fileEntity = fileCache.get(change.getNewPath());
+            FileEntity fileEntity = fileCache.get(targetPath);
 
             if (fileEntity == null) {
                 // New file - add to batch
                 fileEntity = new FileEntity();
                 fileEntity.setRepositoryId(repositoryId);
-                fileEntity.setFilePath(change.getNewPath());
+                fileEntity.setFilePath(targetPath);
                 fileEntity.setFirstCommitId(commit.getId());
                 fileEntity.setCreatedAt(java.time.LocalDateTime.now());
 
@@ -95,15 +102,25 @@ public class FileChangeBatchService {
         // Step 1: Collect new files for batch insert
         List<FileEntity> newFiles = new ArrayList<>();
 
-        for (CommitFileChange change : changes) {
+        Iterator<CommitFileChange> iterator = changes.iterator();
+        while (iterator.hasNext()) {
+            CommitFileChange change = iterator.next();
 
-            FileEntity fileEntity = fileCache.get(change.getNewPath());
+            // Resolve the actual file path (for DELETES, newPath is /dev/null, so we must use oldPath)
+            String targetPath = "DELETE".equals(change.getChangeType()) ? change.getOldPath() : change.getNewPath();
+
+            if ("/dev/null".equals(targetPath)) {
+                iterator.remove();
+                continue;
+            }
+
+            FileEntity fileEntity = fileCache.get(targetPath);
 
             if (fileEntity == null) {
                 // New file - add to batch
                 fileEntity = new FileEntity();
                 fileEntity.setRepositoryId(repositoryId);
-                fileEntity.setFilePath(change.getNewPath());
+                fileEntity.setFilePath(targetPath);
                 fileEntity.setFirstCommitId(change.getCommit().getId());
                 fileEntity.setCreatedAt(java.time.LocalDateTime.now());
 
