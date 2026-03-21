@@ -13,6 +13,8 @@ import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
+import org.eclipse.jgit.diff.Edit;
+import org.eclipse.jgit.diff.EditList;
 import org.springframework.stereotype.Service;
 import org.springframework.util.FileSystemUtils;
 
@@ -226,9 +228,9 @@ public class GitIngestionService {
             if (mode == IngestionMode.FULL || mode == IngestionMode.SMART) {
 
                 List<CommitFileChange> globalBuffer = new ArrayList<>();
+                List<Commit> modifiedCommits = new ArrayList<>();
                 final int GLOBAL_BATCH_LIMIT = 3000;
 
-                // Use a single DiffFormatter but DISABLE line-level features
                 try (DiffFormatter df = new DiffFormatter(
                         org.eclipse.jgit.util.io.DisabledOutputStream.INSTANCE)) {
 
@@ -246,10 +248,12 @@ public class GitIngestionService {
 
                             Commit commitEntity = commitCache.get(commit.getName());
 
-                            // 🔥 Set complexity score based on number of files changed
                             if (commitEntity != null) {
                                 commitEntity.setComplexityScore(diffs.size());
                             }
+
+                            int commitTotalAdded = 0;
+                            int commitTotalDeleted = 0;
 
                             for (DiffEntry diff : diffs) {
                                 CommitFileChange change = new CommitFileChange();
@@ -258,10 +262,21 @@ public class GitIngestionService {
                                 change.setOldPath(diff.getOldPath());
                                 change.setNewPath(diff.getNewPath());
 
-                                // 🔥 CRITICAL: Lines are set to 0 to avoid "Missing Blob" errors
-                                change.setLinesAdded(0);
-                                change.setLinesDeleted(0);
-                                change.setDiffContent(null);
+                                try {
+                                    EditList edits = df.toFileHeader(diff).toEditList();
+                                    int added = 0, deleted = 0;
+                                    for (Edit edit : edits) {
+                                        added += edit.getLengthB();
+                                        deleted += edit.getLengthA();
+                                    }
+                                    change.setLinesAdded(added);
+                                    change.setLinesDeleted(deleted);
+                                    commitTotalAdded += added;
+                                    commitTotalDeleted += deleted;
+                                } catch (Exception editEx) {
+                                    change.setLinesAdded(0);
+                                    change.setLinesDeleted(0);
+                                }
 
                                 globalBuffer.add(change);
 
@@ -273,6 +288,12 @@ public class GitIngestionService {
                                     );
                                     globalBuffer.clear();
                                 }
+                            }
+
+                            if (commitEntity != null) {
+                                commitEntity.setLinesAdded(commitTotalAdded);
+                                commitEntity.setLinesDeleted(commitTotalDeleted);
+                                modifiedCommits.add(commitEntity);
                             }
                         } catch (Exception e) {
                             log.warn("Structural scan failed for commit {}: {}",
@@ -287,6 +308,12 @@ public class GitIngestionService {
                             globalBuffer,
                             fileCache
                     );
+                }
+
+                if (!modifiedCommits.isEmpty()) {
+                    commitRepository.saveAll(modifiedCommits);
+                    commitRepository.flush();
+                    log.info("Updated {} commits with churn metrics", modifiedCommits.size());
                 }
 
             } else {

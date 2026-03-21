@@ -39,12 +39,6 @@ public class CommitFileChange {
     @Column(name = "lines_deleted")
     private Integer linesDeleted;
 
-    @Column(name = "diff_content", columnDefinition = "TEXT")
-    private String diffContent; // will remain NULL - lazy diff strategy
-
     @Column(name = "created_at")
     private LocalDateTime createdAt;
-
-    @Column(name = "diff_computed", nullable = false)
-    private Boolean diffComputed = false;
 }

@@ -13,6 +13,7 @@ import com.codearcheology.shared.dto.RepositoryHealthDTO;
 import com.codearcheology.shared.dto.RepositoryStatusDTO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.jgit.api.Git;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.util.FileSystemUtils;
@@ -37,8 +38,7 @@ public class RepositoryService {
     private final CommitFileChangeRepository commitFileChangeRepository;
     private final StorageConfig storageConfig;
     private final EnrichmentService enrichmentService;
-
-    private final DiffBackfillJob diffBackfillJob;
+    private final TreeSitterParserService treeSitterParserService;
 
     @Async("taskExecutor")
     public void analyzeRepository(String repoUrl) {
@@ -111,7 +111,13 @@ public class RepositoryService {
             repositoryRepository.save(repo);
             log.info("Clone path saved: {}", clonePath);
 
-
+            // Module 2 Step 3: HEAD-First AST Parse
+            try (Git git = Git.open(Path.of(storageConfig.getPath(), "repo-" + repo.getId()).toFile())) {
+                treeSitterParserService.parseHeadCommit(git.getRepository(), repo.getId());
+                log.info("HEAD-first AST parse completed for {}", repoName);
+            } catch (Exception astEx) {
+                log.warn("AST parse failed (non-fatal): {}", astEx.getMessage());
+            }
 
             // 🔥 4️⃣ Update commit count
             long totalCommits = commitRepository.countByRepositoryId(repo.getId());
@@ -131,9 +137,6 @@ public class RepositoryService {
             repo.setUpdatedAt(LocalDateTime.now());
 
             repositoryRepository.save(repo);
-
-            // 🔥 NEW: Trigger the background diff math instantly!
-            diffBackfillJob.triggerBackgroundProcessing();
 
             log.info("====================================");
             log.info("Analysis completed for {}", repoName);
@@ -313,6 +316,14 @@ public class RepositoryService {
                 log.info("Clone path saved during refresh: {}", clonePath);
             }
 
+            // Module 2 Step 3: HEAD-First AST Parse (re-parse on refresh)
+            try (Git git = Git.open(Path.of(storageConfig.getPath(), "repo-" + repositoryId).toFile())) {
+                treeSitterParserService.parseHeadCommit(git.getRepository(), repositoryId);
+                log.info("HEAD-first AST parse completed for {}", repo.getName());
+            } catch (Exception astEx) {
+                log.warn("AST parse failed during refresh (non-fatal): {}", astEx.getMessage());
+            }
+
             long totalCommits = commitRepository.countByRepositoryId(repositoryId);
 
             long endTime = System.currentTimeMillis();
@@ -334,9 +345,6 @@ public class RepositoryService {
             repo.setUpdatedAt(LocalDateTime.now());
 
             repositoryRepository.save(repo);
-
-            // 🔥 NEW: Trigger the background diff math for any newly fetched commits!
-            diffBackfillJob.triggerBackgroundProcessing();
 
             log.info("====================================");
             log.info("Refresh completed for {}", repoName);

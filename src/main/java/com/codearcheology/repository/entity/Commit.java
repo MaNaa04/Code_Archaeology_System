@@ -59,6 +59,12 @@ public class Commit {
     @Column(name = "complexity_score")
     private Integer complexityScore;
 
+    @Column(name = "lines_added")
+    private Integer linesAdded = 0;
+
+    @Column(name = "lines_deleted")
+    private Integer linesDeleted = 0;
+
     @Column(name = "created_at")
     private LocalDateTime createdAt;
 }

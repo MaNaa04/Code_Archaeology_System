@@ -16,6 +16,8 @@ import org.eclipse.jgit.revwalk.RevWalk;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.codearcheology.context.service.JitFetcherService;
+
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -31,6 +33,7 @@ public class OnDemandDiffService {
 
     private final CommitRepository commitRepository;
     private final RepositoryRepository repositoryRepository;
+
 
     /**
      * Generate diff on-demand for a specific commit without storing it
@@ -136,6 +139,10 @@ public class OnDemandDiffService {
 
             // Process each diff entry
             for (DiffEntry diff : diffs) {
+                String targetPath = diff.getNewPath() != null ? diff.getNewPath() : diff.getOldPath();
+                if (targetPath != null && JitFetcherService.isBlockedPath(targetPath)) {
+                    continue;
+                }
 
                 // Generate actual diff content
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -177,5 +184,6 @@ public class OnDemandDiffService {
                     .build();
         }
     }
+
 }
 

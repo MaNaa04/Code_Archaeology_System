@@ -67,10 +67,16 @@ logging:
     org.hibernate.SQL: ERROR
     org.hibernate.type.descriptor.sql: ERROR
     root: INFO
+
+    # Silence the Netty macOS DNS warning completely
+    io.netty.resolver.dns.DnsServerAddressStreamProviders: ERROR
+
   pattern:
     console: "%d{yyyy-MM-dd HH:mm:ss} - %msg%n"
+
   file:
     name: logs/code-archaeology.txt
+
 
 repo:
   storage:
@@ -86,4 +92,17 @@ springdoc:
     display-request-duration: true
     default-models-expand-depth: 1
     default-model-expand-depth: 1
+
+# Maximum file size (in bytes) to parse for AST. 512000 = 500KB
+  app:
+    analysis:
+      max-file-size : 150000
+
+  spring:
+    jpa:
+      properties:
+        hibernate:
+          jdbc:
+            batch_size: 0
+          order_inserts: true
 
