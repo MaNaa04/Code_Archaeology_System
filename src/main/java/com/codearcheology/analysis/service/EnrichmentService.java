@@ -92,49 +92,57 @@ public class EnrichmentService {
                 setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
 
                 // Step 1: Fetch and save all PRs
-                Mono<List<PullRequest>> prIngestion = gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
+                Mono<Long> prIngestion = gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
                                 .map(dto -> PullRequest.builder()
                                                 .prID(dto.getNumber())
                                                 .repository(repoRef)
-                                                .title(dto.getTitle())
-                                                .body(dto.getBody())
+                                                .title(dto.getTitle() != null ? dto.getTitle().replace("\u0000", "") : null)
+                                                .body(dto.getBody() != null ? dto.getBody().replace("\u0000", "") : null)
                                                 .state(dto.getState())
                                                 .createdAt(dto.getCreatedAt())
                                                 .mergedAt(dto.getMergedAt())
                                                 .build())
-                                .collectList()
-                                .flatMap(prs -> Mono.fromCallable(() -> prRepository.saveAll(prs))
-                                                .subscribeOn(Schedulers.boundedElastic()))
-                                .doOnSuccess(prs -> {
-                                        log.info("Saved {} PRs for {}/{}", prs.size(), owner, repo);
+                                .flatMap(pr -> Mono.fromCallable(() -> prRepository.save(pr))
+                                                .subscribeOn(Schedulers.boundedElastic())
+                                                .onErrorResume(e -> {
+                                                        log.warn("Failed to save PR #{}: {}", pr.getPrID(), e.getMessage());
+                                                        return Mono.empty();
+                                                }))
+                                .count()
+                                .doOnSuccess(count -> {
+                                        log.info("Saved {} PRs for {}/{}", count, owner, repo);
                                         // ── Status: FETCHING_ISSUES ───────────────────────────────────────
                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
                                         // Live PR count visible while issues are still loading
-                                        updateCounts(internalRepoId, prs.size(),
+                                        updateCounts(internalRepoId, count.intValue(),
                                                         (int) issueRepository.countByRepository_Id(internalRepoId));
                                 })
                                 .doOnError(error -> log.error("Error during PR ingestion for {}/{}", owner, repo,
                                                 error))
-                                .onErrorReturn(List.of());
+                                .onErrorReturn(0L);
 
                 // Step 2: Fetch and save all Issues
-                Mono<List<Issue>> issueIngestion = gitHubApiClient.fetchIssuesForRepo(owner, repo)
+                Mono<Long> issueIngestion = gitHubApiClient.fetchIssuesForRepo(owner, repo)
                                 .map(dto -> Issue.builder()
                                                 .issueId(dto.getNumber())
                                                 .repository(repoRef)
-                                                .title(dto.getTitle())
-                                                .body(dto.getBody())
+                                                .title(dto.getTitle() != null ? dto.getTitle().replace("\u0000", "") : null)
+                                                .body(dto.getBody() != null ? dto.getBody().replace("\u0000", "") : null)
                                                 .state(dto.getState())
                                                 .createdAt(dto.getCreatedAt())
                                                 .build())
-                                .collectList()
-                                .flatMap(issues -> Mono.fromCallable(() -> issueRepository.saveAll(issues))
-                                                .subscribeOn(Schedulers.boundedElastic()))
-                                .doOnSuccess(issues -> log.info("Saved {} issues for {}/{}", issues.size(), owner,
+                                .flatMap(issue -> Mono.fromCallable(() -> issueRepository.save(issue))
+                                                .subscribeOn(Schedulers.boundedElastic())
+                                                .onErrorResume(e -> {
+                                                        log.warn("Failed to save issue #{}: {}", issue.getIssueId(), e.getMessage());
+                                                        return Mono.empty();
+                                                }))
+                                .count()
+                                .doOnSuccess(count -> log.info("Saved {} issues for {}/{}", count, owner,
                                                 repo))
                                 .doOnError(error -> log.error("Error during Issue ingestion for {}/{}", owner, repo,
                                                 error))
-                                .onErrorReturn(List.of());
+                                .onErrorReturn(0L);
 
                 // Step 3: Wait for BOTH to complete, then trigger linking — no Thread, no sleep
                 Mono.when(prIngestion, issueIngestion)
@@ -208,13 +216,17 @@ public class EnrichmentService {
                                                                         .prID(dto.getNumber())
                                                                         .repository(repoRef)
                                                                         .build());
-                                        pr.setTitle(dto.getTitle());
-                                        pr.setBody(dto.getBody());
+                                        pr.setTitle(dto.getTitle() != null ? dto.getTitle().replace("\u0000", "") : null);
+                                        pr.setBody(dto.getBody() != null ? dto.getBody().replace("\u0000", "") : null);
                                         pr.setState(dto.getState());
                                         pr.setCreatedAt(dto.getCreatedAt());
                                         pr.setMergedAt(dto.getMergedAt());
                                         return prRepository.save(pr);
-                                }).subscribeOn(Schedulers.boundedElastic()))
+                                }).subscribeOn(Schedulers.boundedElastic())
+                                .onErrorResume(e -> {
+                                        log.warn("Failed to update delta PR: {}", e.getMessage());
+                                        return Mono.empty();
+                                }))
                                 .count()
                                 .map(Long::intValue)
                                 .doOnSuccess(count -> {
@@ -240,12 +252,16 @@ public class EnrichmentService {
                                                                         .issueId(dto.getNumber())
                                                                         .repository(repoRef)
                                                                         .build());
-                                        issue.setTitle(dto.getTitle());
-                                        issue.setBody(dto.getBody());
+                                        issue.setTitle(dto.getTitle() != null ? dto.getTitle().replace("\u0000", "") : null);
+                                        issue.setBody(dto.getBody() != null ? dto.getBody().replace("\u0000", "") : null);
                                         issue.setState(dto.getState());
                                         issue.setCreatedAt(dto.getCreatedAt());
                                         return issueRepository.save(issue);
-                                }).subscribeOn(Schedulers.boundedElastic()))
+                                }).subscribeOn(Schedulers.boundedElastic())
+                                .onErrorResume(e -> {
+                                        log.warn("Failed to update delta Issue: {}", e.getMessage());
+                                        return Mono.empty();
+                                }))
                                 .count()
                                 .map(Long::intValue)
                                 .doOnSuccess(count -> log.info("Delta Issue upsert: {} issues processed for {}/{}",
