@@ -5,6 +5,7 @@ package com.codearcheology.analysis.enums;
  *
  * State machine:
  * PENDING ──► FETCHING_PRS ──► FETCHING_ISSUES ──► LINKING ──► COMPLETED
+ *                                                          ──► PARTIAL (some data missing)
  * │
  * (any stage can fall to) ▼
  * FAILED
@@ -28,6 +29,12 @@ public enum EnrichmentStatus {
      */
     COMPLETED,
 
-    /** One or more enrichment steps failed. Check application logs. */
+    /**
+     * Enrichment completed but with partial data — some PRs/Issues might be missing
+     * due to API errors (e.g., 504 timeouts). Check application logs for details.
+     */
+    PARTIAL,
+
+    /** One or more enrichment steps failed catastrophically. Check application logs. */
     FAILED
 }

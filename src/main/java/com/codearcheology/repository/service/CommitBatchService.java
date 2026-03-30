@@ -1,5 +1,6 @@
 package com.codearcheology.repository.service;
 
+import com.codearcheology.analysis.enums.CommitType;
 import com.codearcheology.analysis.service.CommitClassificationService;
 import com.codearcheology.repository.entity.Commit;
 import com.codearcheology.repository.entity.Repository;
@@ -30,11 +31,29 @@ public class CommitBatchService {
 
     private static final int BATCH_SIZE = 500;
 
-    @Transactional
     public List<Commit> saveCommitsInBatches(
             Long repositoryId,
             List<RevCommit> revCommits,
             Map<String, String> branchMap
+    ) {
+        // Phase 1: classify all — no DB connection held
+        Map<String, CommitType> classifications = revCommits.parallelStream()
+                .collect(Collectors.toMap(
+                        RevCommit::getName,
+                        rc -> commitClassificationService.classifyCommit(rc.getFullMessage()),
+                        (existing, replacement) -> existing
+                ));
+
+        // Phase 2: persist — transaction held only during actual DB writes
+        return saveCommitsTransactional(repositoryId, revCommits, branchMap, classifications);
+    }
+
+    @Transactional
+    protected List<Commit> saveCommitsTransactional(
+            Long repositoryId,
+            List<RevCommit> revCommits,
+            Map<String, String> branchMap,
+            Map<String, CommitType> classifications
     ) {
 
         List<Commit> buffer = new ArrayList<>();
@@ -56,7 +75,7 @@ public class CommitBatchService {
 
             // 🔥 Enum-based Commit Classification
             commit.setClassification(
-                    commitClassificationService.classifyCommit(revCommit.getFullMessage())
+                    classifications.get(revCommit.getName())
             );
 
             commit.setCommitDate(

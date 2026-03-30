@@ -15,7 +15,8 @@ import java.time.LocalDateTime;
 public class Commit {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "commit_seq")
+    @SequenceGenerator(name = "commit_seq", sequenceName = "commit_id_seq", allocationSize = 500)
     private Long id;
 
     @ManyToOne(fetch = FetchType.LAZY)
@@ -58,6 +59,12 @@ public class Commit {
 
     @Column(name = "complexity_score")
     private Integer complexityScore;
+
+    @Column(name = "lines_added")
+    private Integer linesAdded = 0;
+
+    @Column(name = "lines_deleted")
+    private Integer linesDeleted = 0;
 
     @Column(name = "created_at")
     private LocalDateTime createdAt;

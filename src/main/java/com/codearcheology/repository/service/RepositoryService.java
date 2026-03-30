@@ -13,6 +13,7 @@ import com.codearcheology.shared.dto.RepositoryHealthDTO;
 import com.codearcheology.shared.dto.RepositoryStatusDTO;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.jgit.api.Git;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Service;
 import org.springframework.util.FileSystemUtils;
@@ -24,6 +25,8 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 @Service
 @RequiredArgsConstructor
@@ -37,6 +40,10 @@ public class RepositoryService {
     private final CommitFileChangeRepository commitFileChangeRepository;
     private final StorageConfig storageConfig;
     private final EnrichmentService enrichmentService;
+    private final TreeSitterParserService treeSitterParserService;
+
+    @org.springframework.beans.factory.annotation.Qualifier("taskExecutor")
+    private final java.util.concurrent.Executor taskExecutor;
 
     @Async("taskExecutor")
     public void analyzeRepository(String repoUrl) {
@@ -98,14 +105,45 @@ public class RepositoryService {
 
         try {
 
-            // 🔥 3️⃣ Trigger ingestion
-            gitIngestionService.processRepository(repoUrl, repo.getId());
-
-            // 🔥 Save clone path to database
-            String clonePath = storageConfig.getPath() + "/repo-" + repo.getId();
+            // 🔥 Save clone path to database early for async tasks (URL-based path for cloud safety)
+            String clonePath = gitIngestionService.getStoragePath(repoUrl);
             repo.setClonePath(clonePath);
             repositoryRepository.save(repo);
             log.info("Clone path saved: {}", clonePath);
+
+            List<CompletableFuture<Void>> pipelineTasks = new CopyOnWriteArrayList<>();
+
+            Runnable onCommitsIngested = () -> {
+                log.info("Commits ingested. Forking AST Parse and Enrichment workers in parallel.");
+                
+                // Module 2 Step 3: HEAD-First AST Parse
+                pipelineTasks.add(CompletableFuture.runAsync(() -> {
+                    try (Git git = Git.open(Path.of(clonePath).toFile())) {
+                        treeSitterParserService.parseHeadCommit(git.getRepository(), repo.getId());
+                        log.info("HEAD-first AST parse completed for {}", repoName);
+                    } catch (Exception astEx) {
+                        log.warn("AST parse failed (non-fatal): {}", astEx.getMessage());
+                    }
+                }, taskExecutor));
+
+                // 🔥 Trigger enrichment: fetch and save PRs & Issues from GitHub
+                String[] ownerRepo = extractOwnerAndRepo(repoUrl);
+                if (ownerRepo != null) {
+                    pipelineTasks.add(CompletableFuture.runAsync(() -> {
+                        try {
+                            enrichmentService.ingestRepositoryMetadata(ownerRepo[0], ownerRepo[1], repo.getId());
+                        } catch (Exception e) {
+                            log.error("Enrichment failed: {}", e.getMessage());
+                        }
+                    }, taskExecutor));
+                }
+            };
+
+            // 🔥 3️⃣ Trigger ingestion (Diffs scan inside processRepository while AST and Enrichment run parallel)
+            gitIngestionService.processRepository(repoUrl, repo.getId(), onCommitsIngested);
+
+            // Wait for both Enrichment and AST parsing branches to resolve before marking as fully matched
+            CompletableFuture.allOf(pipelineTasks.toArray(new CompletableFuture[0])).join();
 
             // 🔥 4️⃣ Update commit count
             long totalCommits = commitRepository.countByRepositoryId(repo.getId());
@@ -131,14 +169,8 @@ public class RepositoryService {
             log.info("Total commits: {}", totalCommits);
             log.info("Time taken: {} seconds", String.format("%.2f", durationSeconds));
             log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
-            log.info("====================================");
-
-            // 🔥 Trigger enrichment: fetch and save PRs & Issues from GitHub
-            String[] ownerRepo = extractOwnerAndRepo(repoUrl);
-            if (ownerRepo != null) {
-                enrichmentService.ingestRepositoryMetadata(ownerRepo[0], ownerRepo[1], repo.getId());
-            }
-
+            // Parallel enrichment triggered earlier via onCommitsIngested callback
+            
         } catch (Exception e) {
 
             repo.setStatus("FAILED");
@@ -219,6 +251,10 @@ public class RepositoryService {
             case COMPLETED -> String.format("Enrichment complete. %d PRs and %d Issues indexed.",
                     repository.getPrCount() != null ? repository.getPrCount() : 0,
                     repository.getIssueCount() != null ? repository.getIssueCount() : 0);
+            case PARTIAL -> String.format("Enrichment completed with partial data. %d PRs and %d Issues indexed. " +
+                    "Some data may be missing due to API errors. Check logs for details.",
+                    repository.getPrCount() != null ? repository.getPrCount() : 0,
+                    repository.getIssueCount() != null ? repository.getIssueCount() : 0);
             case FAILED -> "Enrichment encountered an error. Check application logs for details.";
         };
 
@@ -232,6 +268,23 @@ public class RepositoryService {
                 .issueCount(repository.getIssueCount() != null ? repository.getIssueCount() : 0)
                 .message(message)
                 .build();
+    }
+
+    /**
+     * Checks if a repository's enrichment can be re-triggered.
+     * Returns true for FAILED or PARTIAL states (retriable conditions).
+     *
+     * @param repoId The repository ID to check
+     * @return true if enrichment can be re-run, false otherwise
+     */
+    public boolean canReIngest(Long repoId) {
+        return repositoryRepository.findById(repoId)
+                .map(repo -> {
+                    com.codearcheology.analysis.enums.EnrichmentStatus status = repo.getEnrichmentStatus();
+                    return status == com.codearcheology.analysis.enums.EnrichmentStatus.FAILED
+                            || status == com.codearcheology.analysis.enums.EnrichmentStatus.PARTIAL;
+                })
+                .orElse(false);
     }
 
     public RepositoryStatusDTO getRepositoryStatus(Long id) {
@@ -260,9 +313,24 @@ public class RepositoryService {
         Repository repository = repositoryRepository.findById(id)
                 .orElseThrow(() -> new RuntimeException("Repository not found with id: " + id));
 
+        // 🔥 Clean up filesystem storage before deleting from DB
+        if (repository.getClonePath() != null && !repository.getClonePath().isEmpty()) {
+            try {
+                Path storePath = Path.of(repository.getClonePath());
+                if (Files.exists(storePath)) {
+                    FileSystemUtils.deleteRecursively(storePath.toFile());
+                    log.info("Storage directory deleted: {}", repository.getClonePath());
+                }
+            } catch (Exception e) {
+                log.warn("Could not delete storage directory {}: {}", repository.getClonePath(), e.getMessage());
+                // Non-fatal — continue with DB deletion
+            }
+        }
+
+        // Delete from database (cascades to commits, files, changes)
         repositoryRepository.delete(repository);
 
-        log.info("Repository deleted successfully: {}", repository.getName());
+        log.info("Repository deleted successfully (DB + filesystem): {}", repository.getName());
     }
 
     @Async("taskExecutor")
@@ -291,16 +359,46 @@ public class RepositoryService {
                 log.info("No previous metadata sync found for {}. Falling back to createdAt: {}", repoName, lastSync);
             }
 
-            // 🔥 Step 2 & 3: Run Git ingestion (JGit) and save new commits
-            gitIngestionService.processRepository(repo.getUrl(), repositoryId);
-
-            // 🔥 Ensure clone path is saved (in case it wasn't set during initial
-            // ingestion)
+            // 🔥 Ensure clone path is saved (in case it wasn't set during initial ingestion)
             if (repo.getClonePath() == null || repo.getClonePath().isEmpty()) {
-                String clonePath = storageConfig.getPath() + "/repo-" + repositoryId;
+                String clonePath = gitIngestionService.getStoragePath(repo.getUrl());
                 repo.setClonePath(clonePath);
                 log.info("Clone path saved during refresh: {}", clonePath);
             }
+
+            List<CompletableFuture<Void>> pipelineTasks = new CopyOnWriteArrayList<>();
+
+            final LocalDateTime finalLastSync = lastSync;
+
+            Runnable onCommitsIngested = () -> {
+                log.info("Commits refreshed. Forking AST Parse and Enrichment delta workers in parallel.");
+                // Module 2 Step 3: HEAD-First AST Parse (re-parse on refresh)
+                pipelineTasks.add(CompletableFuture.runAsync(() -> {
+                    try (Git git = Git.open(Path.of(repo.getClonePath()).toFile())) {
+                        treeSitterParserService.parseHeadCommit(git.getRepository(), repositoryId);
+                        log.info("HEAD-first AST parse completed for {}", repo.getName());
+                    } catch (Exception astEx) {
+                        log.warn("AST parse failed during refresh (non-fatal): {}", astEx.getMessage());
+                    }
+                }, taskExecutor));
+
+                String[] ownerRepo = extractOwnerAndRepo(repo.getUrl());
+                if (ownerRepo != null) {
+                    pipelineTasks.add(CompletableFuture.runAsync(() -> {
+                        try {
+                            enrichmentService.refreshEnrich(ownerRepo[0], ownerRepo[1], repositoryId, finalLastSync);
+                        } catch (Exception e) {
+                            log.error("Refresh Enrichment failed: {}", e.getMessage());
+                        }
+                    }, taskExecutor));
+                }
+            };
+
+            // 🔥 Step 2 & 3: Run Git ingestion (JGit) and save new commits
+            gitIngestionService.processRepository(repo.getUrl(), repositoryId, onCommitsIngested);
+
+            // Wait for both Enrichment and AST branches
+            CompletableFuture.allOf(pipelineTasks.toArray(new CompletableFuture[0])).join();
 
             long totalCommits = commitRepository.countByRepositoryId(repositoryId);
 
@@ -331,12 +429,8 @@ public class RepositoryService {
             log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
             log.info("====================================");
 
-            // 🔥 Steps 4-7: Trigger DELTA enrichment (PRs & Issues updated since lastSync)
-            String[] ownerRepo = extractOwnerAndRepo(repo.getUrl());
-            if (ownerRepo != null) {
-                enrichmentService.refreshEnrich(ownerRepo[0], ownerRepo[1], repositoryId, lastSync);
-            }
-
+            // Parallel delta enrichment triggered earlier via onCommitsIngested callback
+            
         } catch (Exception e) {
 
             repo.setStatus("FAILED");
@@ -386,18 +480,14 @@ public class RepositoryService {
         Long totalFiles = fileRepository.countByRepositoryId(id);
 
         // Total file changes
-        Long totalFileChanges = commitFileChangeRepository.count();
+        Long totalFileChanges = commitFileChangeRepository.countByCommit_RepositoryId(id);
 
         // Contributor count
-        Long contributorCount = commitRepository.findTopContributors(id).stream().count();
+        Long contributorCount = commitRepository.countDistinctContributorsByRepositoryId(id);
 
         // Average complexity
-        Double avgComplexity = commitRepository.findByRepositoryId(id)
-                .stream()
-                .filter(c -> c.getComplexityScore() != null)
-                .mapToInt(c -> c.getComplexityScore())
-                .average()
-                .orElse(0.0);
+        Double avgComplexity = commitRepository.findAvgComplexityByRepositoryId(id);
+        if (avgComplexity == null) avgComplexity = 0.0;
 
         // Storage size on disk
         String storageSize = "N/A";

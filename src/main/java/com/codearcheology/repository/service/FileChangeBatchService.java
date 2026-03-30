@@ -38,19 +38,30 @@ public class FileChangeBatchService {
 
         for (CommitFileChange change : changes) {
 
+            // Resolve the actual file path (for DELETES, newPath is /dev/null, so we must use oldPath)
+            String targetPath = "DELETE".equals(change.getChangeType()) ? change.getOldPath() : change.getNewPath();
+
+            if ("/dev/null".equals(targetPath)) {
+                continue;
+            }
+
             // 🔥 Check cache instead of DB query
-            FileEntity fileEntity = fileCache.get(change.getNewPath());
+            FileEntity fileEntity = fileCache.get(targetPath);
 
             if (fileEntity == null) {
-                // New file - add to batch
-                fileEntity = new FileEntity();
-                fileEntity.setRepositoryId(repositoryId);
-                fileEntity.setFilePath(change.getNewPath());
-                fileEntity.setFirstCommitId(commit.getId());
-                fileEntity.setCreatedAt(java.time.LocalDateTime.now());
+                FileEntity newFile = new FileEntity();
+                newFile.setRepositoryId(repositoryId);
+                newFile.setFilePath(targetPath);
+                newFile.setFirstCommitId(commit.getId());
+                newFile.setCreatedAt(java.time.LocalDateTime.now());
 
-                newFiles.add(fileEntity);
-                fileCache.put(fileEntity.getFilePath(), fileEntity);
+                FileEntity existing = fileCache.putIfAbsent(newFile.getFilePath(), newFile);
+                if (existing == null) {
+                    fileEntity = newFile;
+                    newFiles.add(newFile);
+                } else {
+                    fileEntity = existing;
+                }
             }
 
             // Always update last commit
@@ -95,20 +106,34 @@ public class FileChangeBatchService {
         // Step 1: Collect new files for batch insert
         List<FileEntity> newFiles = new ArrayList<>();
 
-        for (CommitFileChange change : changes) {
+        Iterator<CommitFileChange> iterator = changes.iterator();
+        while (iterator.hasNext()) {
+            CommitFileChange change = iterator.next();
 
-            FileEntity fileEntity = fileCache.get(change.getNewPath());
+            // Resolve the actual file path (for DELETES, newPath is /dev/null, so we must use oldPath)
+            String targetPath = "DELETE".equals(change.getChangeType()) ? change.getOldPath() : change.getNewPath();
+
+            if ("/dev/null".equals(targetPath)) {
+                iterator.remove();
+                continue;
+            }
+
+            FileEntity fileEntity = fileCache.get(targetPath);
 
             if (fileEntity == null) {
-                // New file - add to batch
-                fileEntity = new FileEntity();
-                fileEntity.setRepositoryId(repositoryId);
-                fileEntity.setFilePath(change.getNewPath());
-                fileEntity.setFirstCommitId(change.getCommit().getId());
-                fileEntity.setCreatedAt(java.time.LocalDateTime.now());
+                FileEntity newFile = new FileEntity();
+                newFile.setRepositoryId(repositoryId);
+                newFile.setFilePath(targetPath);
+                newFile.setFirstCommitId(change.getCommit().getId());
+                newFile.setCreatedAt(java.time.LocalDateTime.now());
 
-                newFiles.add(fileEntity);
-                fileCache.put(fileEntity.getFilePath(), fileEntity);
+                FileEntity existing = fileCache.putIfAbsent(newFile.getFilePath(), newFile);
+                if (existing == null) {
+                    fileEntity = newFile;
+                    newFiles.add(newFile);
+                } else {
+                    fileEntity = existing;
+                }
             }
 
             fileEntity.setLastCommitId(change.getCommit().getId());
@@ -125,5 +150,8 @@ public class FileChangeBatchService {
         // Step 3: Batch save all file changes
         commitFileChangeRepository.saveAll(changes);
         commitFileChangeRepository.flush();
+
+        // clear persistence context to release memory after large batch
+        entityManager.clear();
     }
 }

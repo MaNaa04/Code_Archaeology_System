@@ -13,7 +13,8 @@ import java.time.LocalDateTime;
 public class CommitFileChange {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "commit_file_change_seq")
+    @SequenceGenerator(name = "commit_file_change_seq", sequenceName = "commit_file_change_id_seq", allocationSize = 500)
     private Long id;
 
     @ManyToOne(fetch = FetchType.LAZY)
@@ -38,9 +39,6 @@ public class CommitFileChange {
 
     @Column(name = "lines_deleted")
     private Integer linesDeleted;
-
-    @Column(name = "diff_content", columnDefinition = "TEXT")
-    private String diffContent; // will remain NULL - lazy diff strategy
 
     @Column(name = "created_at")
     private LocalDateTime createdAt;

@@ -17,7 +17,8 @@ import java.time.LocalDateTime;
 public class CommitPullRequest {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "commit_pr_seq")
+    @SequenceGenerator(name = "commit_pr_seq", sequenceName = "commit_pr_id_seq", allocationSize = 500)
     private Long id;
 
     @ManyToOne(fetch = FetchType.LAZY)

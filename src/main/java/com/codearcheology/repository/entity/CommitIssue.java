@@ -17,7 +17,8 @@ import java.time.LocalDateTime;
 public class CommitIssue {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "commit_issue_seq")
+    @SequenceGenerator(name = "commit_issue_seq", sequenceName = "commit_issue_id_seq", allocationSize = 500)
     private Long id;
 
     @ManyToOne(fetch = FetchType.LAZY)

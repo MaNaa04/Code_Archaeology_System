@@ -9,11 +9,17 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.WebClient;
+import org.springframework.web.reactive.function.client.WebClientRequestException;
+import org.springframework.web.reactive.function.client.WebClientResponseException;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
+import reactor.util.retry.Retry;
 
+import java.io.IOException;
+import java.time.Duration;
 import java.time.ZonedDateTime;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Service
 @Slf4j
@@ -21,14 +27,23 @@ import java.util.List;
 public class GitHubApiClient {
 
     private final WebClient githubWebClient;
+    private static final int MAX_RATE_LIMIT_RETRIES = 5;
+    private static final String RATE_LIMIT_REMAINING = "X-RateLimit-Remaining";
+    private static final String RATE_LIMIT_RESET = "X-RateLimit-Reset";
+
+    // Retry configuration for transient errors (5xx, rate-limit, network errors)
+    private static final int MAX_RETRIES = 5;
+    private static final Duration INITIAL_BACKOFF = Duration.ofSeconds(2);
+    private static final Duration MAX_BACKOFF = Duration.ofSeconds(60);
+
 
     @Value("${github.api.url:https://api.github.com}")
     private String githubApiBaseUrl;
 
     /**
-     * Internal record to hold a page of results and the URL for the next page.
+     * Internal record to hold a page of results, the URL for the next page, and page number.
      */
-    private record Page<T>(List<T> items, String nextUrl) {
+    private record Page<T>(List<T> items, String nextUrl, int pageNumber) {
     }
 
     public Flux<GitHubPullRequestDto> fetchPullRequestsForRepo(String owner, String repo) {
@@ -100,37 +115,118 @@ public class GitHubApiClient {
     }
 
     /**
-     * Core reactive pagination loop. Fetches the initial page, then uses expand()
-     * to recursively fetch subsequent pages as long as a nextUrl exists.
+     * Core reactive pagination loop with page-level checkpointing.
+     * Uses expand() to recursively fetch subsequent pages as long as a nextUrl exists.
+     * Tracks last successfully processed page so retries resume from the failed page.
      */
     private <T> Flux<T> fetchPaginated(String initialUrl, Class<T> responseType) {
-        return fetchPage(initialUrl, responseType)
+        AtomicInteger lastSavedPage = new AtomicInteger(0);
+        String context = extractContextFromUrl(initialUrl);
+
+        return fetchPageWithRetry(initialUrl, responseType, 1, context)
                 .expand(page -> {
                     if (page.nextUrl() == null) {
                         return Mono.empty(); // Stop fetching when no "next" link is present
                     }
-                    return fetchPage(page.nextUrl(), responseType);
+                    return fetchPageWithRetry(page.nextUrl(), responseType, page.pageNumber() + 1, context);
+                })
+                .doOnNext(page -> {
+                    lastSavedPage.set(page.pageNumber());
+                    log.debug("Successfully processed page {} for {}", page.pageNumber(), context);
                 })
                 .flatMapIterable(Page::items);
     }
 
     /**
-     * Fetches a single page and parses the Link header to find the next page URL.
+     * Extracts a human-readable context string from URL for logging purposes.
      */
-    private <T> Mono<Page<T>> fetchPage(String url, Class<T> responseType) {
+    private String extractContextFromUrl(String url) {
+        // Extract meaningful context from URL for logging
+        if (url.contains("/pulls")) {
+            if (url.contains("/commits")) {
+                return "PR commits";
+            }
+            return "PRs";
+        } else if (url.contains("/issues")) {
+            return "Issues";
+        }
+        return "GitHub API";
+    }
+
+    /**
+     * Fetches a single page with retry logic for transient errors.
+     */
+    private <T> Mono<Page<T>> fetchPageWithRetry(String url, Class<T> responseType, int pageNumber, String context) {
+        String pageContext = String.format("%s page=%d", context, pageNumber);
+        return withRetry(fetchPage(url, responseType, pageNumber), pageContext);
+    }
+
+    /**
+     * Fetches a single page and parses the Link header to find the next page URL.
+     * Rate limit handling is done here, but transient errors (5xx) are propagated
+     * and handled by the withRetry wrapper.
+     */
+    private <T> Mono<Page<T>> fetchPage(String url, Class<T> responseType, int pageNumber) {
         return githubWebClient.get()
                 .uri(url)
                 .exchangeToMono(response -> {
+                    HttpHeaders headers = response.headers().asHttpHeaders();
+                    int statusCode = response.statusCode().value();
+
+                    // Handle rate limit (403/429) - extract delay info for retry logic
+                    if (statusCode == 403 || statusCode == 429) {
+                        return handleRateLimitAndRetry(response, headers, url);
+                    }
+
+                    // Propagate server errors (5xx) and other client errors - withRetry will handle
                     if (response.statusCode().isError()) {
                         return response.createException().flatMap(Mono::error);
                     }
 
-                    String linkHeader = response.headers().asHttpHeaders().getFirst(HttpHeaders.LINK);
+                    String linkHeader = headers.getFirst(HttpHeaders.LINK);
                     String nextUrl = extractNextUrl(linkHeader);
 
                     return response.bodyToFlux(responseType)
                             .collectList()
-                            .map(items -> new Page<>(items, nextUrl));
+                            .map(items -> new Page<>(items, nextUrl, pageNumber));
+                });
+    }
+
+    /**
+     * Handles GitHub rate limit responses (403/429).
+     * Extracts reset time from headers and waits before signaling for retry.
+     */
+    private <T> Mono<Page<T>> handleRateLimitAndRetry(
+            org.springframework.web.reactive.function.client.ClientResponse response,
+            HttpHeaders headers,
+            String url) {
+
+        String remaining = headers.getFirst(RATE_LIMIT_REMAINING);
+        String reset = headers.getFirst(RATE_LIMIT_RESET);
+
+        // Consume the response body to avoid leaks
+        return response.bodyToMono(String.class)
+                .flatMap(body -> {
+                    if (remaining != null && reset != null) {
+                        try {
+                            long resetEpochSeconds = Long.parseLong(reset);
+                            long delayMs = Math.max(0, (resetEpochSeconds * 1000L) - System.currentTimeMillis()) + 1000L;
+                            log.warn("[GitHubApiClient] Rate limit hit (remaining={}). Will wait ~{} seconds before retry for: {}",
+                                    remaining, delayMs / 1000, url);
+
+                            // Signal error so withRetry can handle - it will apply the backoff
+                            return Mono.delay(Duration.ofMillis(delayMs))
+                                    .then(Mono.error(new WebClientResponseException(
+                                            response.statusCode().value(),
+                                            "Rate limit exceeded - retrying after delay",
+                                            headers,
+                                            body.getBytes(),
+                                            null)));
+                        } catch (NumberFormatException ex) {
+                            log.warn("[GitHubApiClient] Invalid X-RateLimit-Reset header: {}", reset);
+                        }
+                    }
+                    return response.createException().flatMap(Mono::error);
                 });
     }
 
@@ -163,5 +259,74 @@ public class GitHubApiClient {
             }
         }
         return null;
+    }
+
+    /**
+     * Wraps a Mono with retry logic for transient errors.
+     * Handles:
+     * - Rate limit errors (403/429) with exponential backoff
+     * - Transient server errors (500, 502, 503, 504) with exponential backoff
+     * - Network-level errors (IOException) with exponential backoff
+     *
+     * @param source  The Mono to wrap with retry logic
+     * @param context A descriptive string for logging (e.g., "PRs page=87")
+     * @return Mono with retry behavior applied
+     */
+    private <T> Mono<T> withRetry(Mono<T> source, String context) {
+        return source.retryWhen(
+                Retry.backoff(MAX_RETRIES, INITIAL_BACKOFF)
+                        .maxBackoff(MAX_BACKOFF)
+                        .jitter(0.3)
+                        .filter(throwable -> {
+                            if (throwable instanceof WebClientResponseException ex) {
+                                int status = ex.getStatusCode().value();
+
+                                // Retry on rate-limit (403 / 429)
+                                if (status == 403 || status == 429) {
+                                    log.warn("[GitHubApiClient] Rate limit {} on {} — will retry", status, context);
+                                    return true;
+                                }
+
+                                // Retry on transient server errors: 500, 502, 503, 504
+                                if (status == 500 || status == 502 || status == 503 || status == 504) {
+                                    log.warn("[GitHubApiClient] Transient {} on {} — will retry", status, context);
+                                    return true;
+                                }
+
+                                // 4xx (except 403/429 above) — don't retry, fail fast
+                                log.error("[GitHubApiClient] Non-retryable {} error on {}", status, context);
+                                return false;
+                            }
+
+                            // Network-level errors (timeout, connection refused) — retry
+                            if (throwable instanceof IOException) {
+                                log.warn("[GitHubApiClient] Network error on {} — will retry: {}",
+                                        context, throwable.getMessage());
+                                return true;
+                            }
+
+                            // WebClientRequestException wraps IOException for connection errors BEFORE response
+                            if (throwable instanceof WebClientRequestException req) {
+                                if (req.getCause() instanceof IOException) {
+                                    log.warn("[GitHubApiClient] Network error on {} — will retry: {}",
+                                            context, req.getMessage());
+                                    return true;
+                                }
+                            }
+
+                            // Unknown errors — don't retry
+                            log.error("[GitHubApiClient] Unknown error on {} — not retrying: {}",
+                                    context, throwable.getClass().getName());
+                            return false;
+                        })
+                        .doBeforeRetry(signal ->
+                                log.warn("[GitHubApiClient] Retry #{} for {} after: {}",
+                                        signal.totalRetries() + 1, context, signal.failure().getMessage())
+                        )
+                        .onRetryExhaustedThrow((spec, signal) -> {
+                            log.error("[GitHubApiClient] Exhausted {} retries for {}", MAX_RETRIES, context);
+                            return new RuntimeException("Retry exhausted for " + context, signal.failure());
+                        })
+        );
     }
 }

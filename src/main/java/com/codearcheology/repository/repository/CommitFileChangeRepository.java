@@ -14,13 +14,16 @@ public interface CommitFileChangeRepository
     @Query("""
         SELECT new com.codearcheology.repository.dto.HotspotDTO(
             f.filePath,
-            COUNT(cfc.id)
+            CAST(SUM(cfc.linesAdded + cfc.linesDeleted) AS long)
         )
         FROM CommitFileChange cfc
         JOIN cfc.file f
         WHERE f.repositoryId = :repositoryId
         GROUP BY f.filePath
-        ORDER BY COUNT(cfc.id) DESC
+        ORDER BY SUM(cfc.linesAdded + cfc.linesDeleted) DESC
     """)
     List<HotspotDTO> findHotspotsByRepositoryId(@Param("repositoryId") Long repositoryId);
+
+    long countByCommit_RepositoryId(Long repositoryId);
+
 }

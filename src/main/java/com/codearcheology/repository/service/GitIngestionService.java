@@ -13,6 +13,10 @@ import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.diff.DiffFormatter;
+import org.eclipse.jgit.diff.Edit;
+import org.eclipse.jgit.diff.EditList;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.util.FileSystemUtils;
 
@@ -30,6 +34,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 
@@ -42,6 +51,13 @@ public class GitIngestionService {
     private final CommitBatchService commitBatchService;
     private final FileRepository fileRepository;
     private final StorageConfig storageConfig;
+    @Qualifier("diffExecutor")
+    private final Executor diffExecutor;
+
+  
+
+    @Value("${ingestion.diff.chunk-size:1000}")
+    private int diffChunkSize;
 
     private static final int FULL_THRESHOLD = 50_000;
     private static final int SMART_THRESHOLD = 300_000;
@@ -49,64 +65,165 @@ public class GitIngestionService {
 
 
 
-    public Path createStorageDirectory(Long repositoryId) throws IOException {
+    /**
+     * Returns the storage path for a repository URL without creating it.
+     * Use this to set the clone path in database before actual cloning.
+     */
+    public String getStoragePath(String repoUrl) {
+        return computeStoragePath(repoUrl).toString();
+    }
+
+    /**
+     * Creates storage directory using a hash of the normalized URL.
+     * This ensures the same URL always maps to the same directory,
+     * regardless of database ID - making it cloud-safe and idempotent.
+     * 
+     * NOTE: Does NOT create the directory on disk — lets JGit create it during clone.
+     */
+    public Path computeStoragePath(String repoUrl) {
 
         Path root = Path.of(storageConfig.getPath());
 
+        // Use URL hash for path - deterministic and collision-resistant
+        String urlHash = generateUrlHash(repoUrl);
+        return root.resolve(urlHash);
+    }
+
+    /**
+     * Generates a short, filesystem-safe hash from the repository URL.
+     * Example: "github.com/netdata/netdata" → "netdata-netdata-a1b2c3d4"
+     */
+    private String generateUrlHash(String repoUrl) {
+        String normalized = normalizeGitUrl(repoUrl);
+
+        // Extract owner/repo for readability (e.g., "netdata-netdata")
+        String[] parts = normalized.split("/");
+        String readablePart = parts.length >= 2
+            ? parts[parts.length - 2] + "-" + parts[parts.length - 1]
+            : parts[parts.length - 1];
+
+        // Add short hash suffix for uniqueness (handles edge cases)
+        String hash = Integer.toHexString(normalized.hashCode());
+
+        // Sanitize for filesystem (remove special chars)
+        readablePart = readablePart.replaceAll("[^a-zA-Z0-9-]", "_");
+
+        return readablePart + "-" + hash;
+    }
+
+    private boolean isValidBareRepository(File repoFolder) {
+    boolean hasHead    = new File(repoFolder, "HEAD").isFile();
+    boolean hasConfig  = new File(repoFolder, "config").isFile();
+    boolean hasObjects = new File(repoFolder, "objects").isDirectory();
+    boolean hasRefs    = new File(repoFolder, "refs").isDirectory();
+
+    if (!hasHead || !hasConfig) {
+        log.warn("Incomplete bare repo at {}. Missing: {}{}",
+            repoFolder,
+            hasHead    ? "" : "HEAD ",
+            hasConfig  ? "" : "config");
+    }
+
+    return hasHead && hasConfig && hasObjects && hasRefs;
+}
+
+
+    public Git cloneRepositoryBare(String repoUrl, Path repoDir) throws GitAPIException, IOException {
+
+    File repoFolder = repoDir.toFile();
+
+    if (repoFolder.exists() && repoFolder.list() != null && repoFolder.list().length > 0) {
+
+        // ✅ STEP 1: Validate structure BEFORE trying to open
+        // This catches interrupted/partial clones (missing HEAD or config)
+        if (!isValidBareRepository(repoFolder)) {
+            throw new IllegalStateException(String.format(
+                "Repository directory exists but is incomplete (likely an interrupted clone). " +
+                "Critical files (HEAD, config) are missing. " +
+                "Please manually delete this directory and retry ingestion.%n" +
+                "Directory: %s",
+                repoFolder.getAbsolutePath()
+            ));
+        }
+
+        // ✅ STEP 2: Structure is valid — now try opening it
+        log.info("Opening existing repository at {}", repoDir);
+        Git git;
+        try {
+            git = Git.open(repoFolder);
+        } catch (Exception e) {
+            throw new IllegalStateException(String.format(
+                "Repository directory looks structurally valid but JGit could not open it. " +
+                "It may be corrupted in a non-obvious way. " +
+                "Please manually delete and retry.%n" +
+                "Directory: %s%nCause: %s",
+                repoFolder.getAbsolutePath(), e.getMessage()
+            ), e);
+        }
+
+        // ✅ STEP 3: Verify the remote URL matches what was requested
+        String existingRemoteUrl = git.getRepository()
+                .getConfig()
+                .getString("remote", "origin", "url");
+
+        if (existingRemoteUrl == null || existingRemoteUrl.isBlank()) {
+            git.close();
+            throw new IllegalStateException(String.format(
+                "Repository has no remote URL configured in its config file. " +
+                "Please manually delete this directory and retry.%n" +
+                "Directory: %s",
+                repoFolder.getAbsolutePath()
+            ));
+        }
+
+        String normalizedExisting  = normalizeGitUrl(existingRemoteUrl);
+        String normalizedRequested = normalizeGitUrl(repoUrl);
+
+        if (!normalizedExisting.equals(normalizedRequested)) {
+            git.close();
+            throw new IllegalStateException(String.format(
+                "Repository URL mismatch. The existing clone belongs to a different repository.%n" +
+                "Existing:  %s%n" +
+                "Requested: %s%n" +
+                "Please manually delete this directory and retry.%n" +
+                "Directory: %s",
+                existingRemoteUrl, repoUrl, repoFolder.getAbsolutePath()
+            ));
+        }
+
+        // ✅ All checks passed — fetch latest changes
+        log.info("Fetching latest changes from remote...");
+        try {
+            git.fetch().call();
+        } catch (GitAPIException e) {
+            git.close();
+            throw e; // Let the caller handle network errors
+        }
+        return git;
+    }
+
+    // Fresh clone (directory doesn't exist yet)
+    log.info("Cloning repository: {}", repoUrl);
+    return Git.cloneRepository()
+            .setURI(repoUrl)
+            .setDirectory(repoFolder)
+            .setBare(true)
+            .setCloneAllBranches(false)
+            .call();
+}
+
+    
+
+    public void processRepository(String repoUrl, Long repositoryId, Runnable onCommitsIngested) throws Exception {
+
+        // 🔥 Compute path WITHOUT creating directory — let JGit create it during clone
+        Path repoDir = computeStoragePath(repoUrl);
+        
+        // Ensure parent root directory exists (but not the repo directory itself)
+        Path root = Path.of(storageConfig.getPath());
         if (!Files.exists(root)) {
             Files.createDirectories(root);
         }
-
-        Path repoPath = root.resolve("repo-" + repositoryId);
-
-        if (!Files.exists(repoPath)) {
-            Files.createDirectories(repoPath);
-        }
-
-        return repoPath;
-    }
-
-    public Git cloneRepositoryBare(String repoUrl, Path repoDir)
-            throws GitAPIException {
-
-        File repoFolder = repoDir.toFile();
-
-        // ✅ If repo already exists → try to open it
-        if (repoFolder.exists() && repoFolder.list() != null && repoFolder.list().length > 0) {
-            log.info("Opening existing repository at {}", repoDir);
-
-            try {
-                Git git = Git.open(repoFolder);
-                log.info("Fetching latest changes from remote...");
-                git.fetch().call(); // 🔥 This pulls the new 9th commit down from GitHub!
-                return git;
-            } catch (Exception e) {
-                // 🔥 Self-healing: Corrupted repo detected, delete and reclone
-                log.warn("Corrupted repo detected at {}. Recloning...", repoDir);
-                try {
-                    FileSystemUtils.deleteRecursively(repoFolder);
-                    log.info("Corrupted repo deleted, proceeding with fresh clone");
-                } catch (Exception deleteEx) {
-                    log.error("Failed to delete corrupted repo: {}", deleteEx.getMessage());
-                    throw new RuntimeException("Cannot recover from corrupted repository", deleteEx);
-                }
-            }
-        }
-
-        // Clone repository (first time or after corruption cleanup)
-        log.info("Cloning repository: {}", repoUrl);
-
-        return Git.cloneRepository()
-                .setURI(repoUrl)
-                .setDirectory(repoFolder)
-                .setBare(true)
-                .setCloneAllBranches(false)
-                .call();
-    }
-
-    public void processRepository(String repoUrl, Long repositoryId) throws Exception {
-
-        Path repoDir = createStorageDirectory(repositoryId);
 
         try (Git git = cloneRepositoryBare(repoUrl, repoDir)) {
 
@@ -136,51 +253,50 @@ public class GitIngestionService {
                 log.info("Full ingestion mode: processing entire history");
             }
 
-            // 🔥 STEP 0 — Detect ingestion mode BEFORE creating main RevWalk
-            IngestionMode mode;
-            try (RevWalk modeWalk = new RevWalk(git.getRepository())) {
-                mode = detectIngestionMode(modeWalk, head);
-                log.info("Selected ingestion mode: {}", mode);
-                // Store mode in repository table later (optional)
-            }
-
-            try (RevWalk revWalk = new RevWalk(git.getRepository())) {
-
-            RevCommit rootCommit = revWalk.parseCommit(head);
-            revWalk.markStart(rootCommit);
-
+            // 🔥 STEP 1 — Collect commits first (single walk)
             List<RevCommit> commitList = new ArrayList<>();
+            try (RevWalk revWalk = new RevWalk(git.getRepository())) {
+                RevCommit rootCommit = revWalk.parseCommit(head);
+                revWalk.markStart(rootCommit);
 
-            // 🔥 STEP 1 — Collect commits with mode-based filtering + incremental stop
-            for (RevCommit commit : revWalk) {
+                for (RevCommit commit : revWalk) {
 
-                // 🔥 If refresh mode and we hit existing commit → STOP WALK
-                if (latestStoredHash != null &&
-                    commit.getName().equals(latestStoredHash)) {
+                    // 🔥 If refresh mode and we hit existing commit → STOP WALK
+                    if (latestStoredHash != null &&
+                        commit.getName().equals(latestStoredHash)) {
 
-                    log.info("Reached existing commit {} - stopping incremental walk",
-                            latestStoredHash.substring(0, 8));
-                    break;
-                }
-
-                if (mode == IngestionMode.ARCHITECTURE) {
-
-                    // Only keep merge commits
-                    if (commit.getParentCount() > 1) {
-                        commitList.add(commit);
+                        log.info("Reached existing commit {} - stopping incremental walk",
+                                latestStoredHash.substring(0, 8));
+                        break;
                     }
 
-                } else if (mode == IngestionMode.SMART) {
-
-                    // Skip 4 out of 5 commits (light sampling)
-                    if (commitList.size() % 5 == 0) {
-                        commitList.add(commit);
+                    if (commitList.size() >= COUNT_LIMIT) {
+                        break;
                     }
 
-                } else {
-                    // FULL mode
                     commitList.add(commit);
                 }
+            }
+
+            // 🔥 STEP 1.5 — Decide mode AFTER collection and apply filtering
+            IngestionMode mode = commitList.size() < FULL_THRESHOLD ? IngestionMode.FULL
+                               : commitList.size() < SMART_THRESHOLD ? IngestionMode.SMART
+                               : IngestionMode.ARCHITECTURE;
+
+            log.info("Estimated commit count: {}, Selected ingestion mode: {}", commitList.size(), mode);
+
+            if (mode == IngestionMode.ARCHITECTURE) {
+                commitList = commitList.stream()
+                        .filter(c -> c.getParentCount() > 1)
+                        .collect(Collectors.toList());
+            } else if (mode == IngestionMode.SMART) {
+                List<RevCommit> sampled = new ArrayList<>();
+                for (int i = 0; i < commitList.size(); i++) {
+                    if (i % 5 == 0) {
+                        sampled.add(commitList.get(i));
+                    }
+                }
+                commitList = sampled;
             }
 
             log.info("New commits detected: {}", commitList.size());
@@ -211,119 +327,176 @@ public class GitIngestionService {
             log.info("Commit cache initialized with {} commits", commitCache.size());
 
             // 🔥 STEP 2.6 — Preload file cache ONCE (avoid reloading per commit)
-            Map<String, FileEntity> fileCache =
-                    fileRepository
-                            .findByRepositoryId(repositoryId)
-                            .stream()
-                            .collect(Collectors.toMap(
-                                    FileEntity::getFilePath,
-                                    f -> f
-                            ));
+            Map<String, FileEntity> fileCache = fileRepository.findByRepositoryId(repositoryId)
+                    .stream()
+                    .collect(Collectors.toConcurrentMap(
+                            FileEntity::getFilePath,
+                            f -> f,
+                            (a, b) -> a
+                    ));
 
             log.info("File cache initialized with {} existing files", fileCache.size());
 
             // 🔥 STEP 3 — High-Speed Structural Ingestion (No Blobs Needed)
             if (mode == IngestionMode.FULL || mode == IngestionMode.SMART) {
 
-                List<CommitFileChange> globalBuffer = new ArrayList<>();
+                List<DiffResult> allResults = processDiffsInParallel(commitList, commitCache, git.getRepository());
+
+                // Flush file changes in batches
                 final int GLOBAL_BATCH_LIMIT = 3000;
+                List<CommitFileChange> globalBuffer = new ArrayList<>();
+                List<Commit> modifiedCommits = new ArrayList<>();
 
-                // Use a single DiffFormatter but DISABLE line-level features
-                try (DiffFormatter df = new DiffFormatter(
-                        org.eclipse.jgit.util.io.DisabledOutputStream.INSTANCE)) {
-
-                    df.setRepository(git.getRepository());
-                    df.setDetectRenames(true);
-
-                    for (RevCommit commit : commitList) {
-                        if (commit.getParentCount() == 0) continue;
-
-                        try {
-                            RevCommit parent = revWalk.parseCommit(commit.getParent(0).getId());
-
-                            // scan() only compares Tree structures (metadata), not file content
-                            List<DiffEntry> diffs = df.scan(parent.getTree(), commit.getTree());
-
-                            Commit commitEntity = commitCache.get(commit.getName());
-
-                            // 🔥 Set complexity score based on number of files changed
-                            if (commitEntity != null) {
-                                commitEntity.setComplexityScore(diffs.size());
-                            }
-
-                            for (DiffEntry diff : diffs) {
-                                CommitFileChange change = new CommitFileChange();
-                                change.setCommit(commitEntity);
-                                change.setChangeType(diff.getChangeType().name());
-                                change.setOldPath(diff.getOldPath());
-                                change.setNewPath(diff.getNewPath());
-
-                                // 🔥 CRITICAL: Lines are set to 0 to avoid "Missing Blob" errors
-                                change.setLinesAdded(0);
-                                change.setLinesDeleted(0);
-                                change.setDiffContent(null);
-
-                                globalBuffer.add(change);
-
-                                if (globalBuffer.size() >= GLOBAL_BATCH_LIMIT) {
-                                    fileChangeBatchService.saveAllChanges(
-                                            repositoryId,
-                                            globalBuffer,
-                                            fileCache
-                                    );
-                                    globalBuffer.clear();
-                                }
-                            }
-                        } catch (Exception e) {
-                            log.warn("Structural scan failed for commit {}: {}",
-                                    commit.getName().substring(0, 8), e.getMessage());
-                        }
+                for (DiffResult result : allResults) {
+                    globalBuffer.addAll(result.changes());
+                    if (result.commit() != null) modifiedCommits.add(result.commit());
+                    if (globalBuffer.size() >= GLOBAL_BATCH_LIMIT) {
+                        fileChangeBatchService.saveAllChanges(repositoryId, globalBuffer, fileCache);
+                        globalBuffer.clear();
                     }
                 }
-
+                
                 if (!globalBuffer.isEmpty()) {
-                    fileChangeBatchService.saveAllChanges(
-                            repositoryId,
-                            globalBuffer,
-                            fileCache
-                    );
+                    fileChangeBatchService.saveAllChanges(repositoryId, globalBuffer, fileCache);
                 }
+                
+                if (!modifiedCommits.isEmpty()) {
+                    // ✅ Batch in chunks of 2000 — don't hold 21k entities dirty then flush all at once
+                    partitionList(modifiedCommits, 2000).forEach(batch -> {
+                        commitRepository.saveAll(batch);
+                        commitRepository.flush();
+                    });
+                }
+                
+                log.info("Updated {} commits with churn metrics", modifiedCommits.size());
 
             } else {
                 log.info("ARCHITECTURE mode: Skipping file-level storage");
             }
 
-            } // Close RevWalk try-with-resources
+            // ✅ NOW fire callback — all FileEntity rows committed and visible to parseHeadCommit()
+            if (onCommitsIngested != null) {
+                onCommitsIngested.run();
+            }
 
         } // Close Git try-with-resources - repository kept for reuse
     }
 
-    private IngestionMode detectIngestionMode(RevWalk walk, ObjectId head) throws IOException {
+    record DiffResult(Commit commit, List<CommitFileChange> changes) {}
 
-        walk.markStart(walk.parseCommit(head));
+    private List<DiffResult> processDiffsInParallel(
+            List<RevCommit> commitList,
+            Map<String, Commit> commitCache,
+            org.eclipse.jgit.lib.Repository gitRepo) {
 
-        int count = 0;
+        int cores = Runtime.getRuntime().availableProcessors();
+        int chunkSize = Math.max(500, commitList.size() / (cores > 0 ? cores * 2 : 2));
+        List<List<RevCommit>> partitions = partitionList(commitList, chunkSize);
 
-        for (RevCommit commit : walk) {
-            count++;
+        List<CompletableFuture<List<DiffResult>>> futures = partitions.stream()
+                .map(chunk -> CompletableFuture.supplyAsync(() -> {
+                    List<DiffResult> results = new ArrayList<>();
+                    // ✅ Each thread gets its OWN DiffFormatter + RevWalk — thread-safe
+                    try (DiffFormatter df = new DiffFormatter(org.eclipse.jgit.util.io.DisabledOutputStream.INSTANCE);
+                         RevWalk localWalk = new RevWalk(gitRepo)) {
+                        df.setRepository(gitRepo);
+                        df.setDetectRenames(true);
 
-            if (count >= COUNT_LIMIT) {
-                break; // don't walk millions
-            }
-        }
+                        for (RevCommit commit : chunk) {
+                            if (commit.getParentCount() == 0) continue;
+                            try {
+                                RevCommit parent = localWalk.parseCommit(commit.getParent(0).getId());
+                                List<DiffEntry> diffs = df.scan(parent.getTree(), commit.getTree());
+                                Commit entity = commitCache.get(commit.getName());
 
-        log.info("Estimated commit count: {}", count);
+                                int totalAdded = 0, totalDeleted = 0;
+                                List<CommitFileChange> changes = new ArrayList<>();
 
-        if (count < FULL_THRESHOLD) {
-            return IngestionMode.FULL;
-        } else if (count < SMART_THRESHOLD) {
-            return IngestionMode.SMART;
-        } else {
+                                for (DiffEntry diff : diffs) {
+                                    CommitFileChange change = new CommitFileChange();
+                                    change.setCommit(entity);
+                                    change.setChangeType(diff.getChangeType().name());
+                                    change.setOldPath(diff.getOldPath());
+                                    change.setNewPath(diff.getNewPath());
+                                    try {
+                                        EditList edits = df.toFileHeader(diff).toEditList();
+                                        int added = 0, deleted = 0;
+                                        for (Edit edit : edits) {
+                                            added += edit.getLengthB();
+                                            deleted += edit.getLengthA();
+                                        }
+                                        change.setLinesAdded(added);
+                                        change.setLinesDeleted(deleted);
+                                        totalAdded += added;
+                                        totalDeleted += deleted;
+                                    } catch (Exception e) {
+                                        change.setLinesAdded(0); change.setLinesDeleted(0);
+                                    }
+                                    changes.add(change);
+                                }
 
-            return IngestionMode.ARCHITECTURE;
-        }
+                                if (entity != null) {
+                                    entity.setComplexityScore(diffs.size());
+                                    entity.setLinesAdded(totalAdded);
+                                    entity.setLinesDeleted(totalDeleted);
+                                }
+                                results.add(new DiffResult(entity, changes));
+                            } catch (Exception e) {
+                                log.warn("Diff failed for {}: {}", commit.getName().substring(0,8), e.getMessage());
+                            }
+                        }
+                    } catch (Exception e) {
+                        log.error("Chunk diff processing failed: {}", e.getMessage());
+                    }
+                    return results;
+                }, diffExecutor))
+                .collect(Collectors.toList());
+
+        return futures.stream()
+                .flatMap(f -> f.join().stream())
+                .collect(Collectors.toList());
     }
 
+    private <T> List<List<T>> partitionList(List<T> list, int chunkSize) {
+        List<List<T>> partitions = new ArrayList<>();
+        if (list == null || list.isEmpty()) return partitions;
+        int size = Math.max(1, chunkSize);
+        for (int i = 0; i < list.size(); i += size) {
+            partitions.add(list.subList(i, Math.min(list.size(), i + size)));
+        }
+        return partitions;
+    }
 
+    /**
+     * Normalizes Git URLs for comparison.
+     * Handles variations like:
+     *   - https://github.com/foo/bar.git
+     *   - https://github.com/foo/bar
+     *   - git@github.com:foo/bar.git
+     * All normalize to: github.com/foo/bar
+     */
+    private String normalizeGitUrl(String url) {
+        if (url == null) return "";
+        String normalized = url.toLowerCase().trim();
+
+        // Remove protocol
+        normalized = normalized.replaceFirst("^https?://", "");
+        normalized = normalized.replaceFirst("^git@", "");
+
+        // Convert SSH format (github.com:user/repo) to path format (github.com/user/repo)
+        normalized = normalized.replace(":", "/");
+
+        // Remove .git suffix
+        if (normalized.endsWith(".git")) {
+            normalized = normalized.substring(0, normalized.length() - 4);
+        }
+
+        // Remove trailing slash
+        if (normalized.endsWith("/")) {
+            normalized = normalized.substring(0, normalized.length() - 1);
+        }
+
+        return normalized;
+    }
 
 }
