@@ -8,7 +8,9 @@ import java.time.LocalDateTime;
 @Table(name = "function_entities")
 @Getter @Setter @Builder @NoArgsConstructor @AllArgsConstructor
 public class FunctionEntity {
-    @Id @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @Id
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "function_entity_seq")
+    @SequenceGenerator(name = "function_entity_seq", sequenceName = "function_entity_id_seq", allocationSize = 500)
     private Long id;
 
     @ManyToOne(fetch = FetchType.LAZY)

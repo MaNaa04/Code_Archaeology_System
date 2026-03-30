@@ -14,7 +14,8 @@ import java.time.LocalDateTime;
 public class Repository {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "repository_seq")
+    @SequenceGenerator(name = "repository_seq", sequenceName = "repository_id_seq", allocationSize = 1)
     private Long id;
 
     @Column(nullable = false, unique = true, length = 500)

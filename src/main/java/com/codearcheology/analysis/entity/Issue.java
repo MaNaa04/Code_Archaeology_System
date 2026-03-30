@@ -19,7 +19,8 @@ import java.time.ZonedDateTime;
 public class Issue {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "issue_seq")
+    @SequenceGenerator(name = "issue_seq", sequenceName = "issue_id_seq", allocationSize = 500)
     @Column(name = "id")
     private Long id; // Auto-generated surrogate key
 

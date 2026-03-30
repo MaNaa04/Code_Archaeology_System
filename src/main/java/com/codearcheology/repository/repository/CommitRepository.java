@@ -71,4 +71,10 @@ public interface CommitRepository extends JpaRepository<Commit, Long> {
     """)
     List<CommitTypeSummaryDTO> getCommitTypeSummary(@Param("repositoryId") Long repositoryId);
 
+    @Query("SELECT AVG(c.complexityScore) FROM Commit c WHERE c.repository.id = :id AND c.complexityScore IS NOT NULL")
+    Double findAvgComplexityByRepositoryId(@Param("id") Long id);
+
+    @Query("SELECT COUNT(DISTINCT c.authorEmail) FROM Commit c WHERE c.repository.id = :id")
+    Long countDistinctContributorsByRepositoryId(@Param("id") Long id);
+
 }

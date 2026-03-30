@@ -17,7 +17,7 @@ import org.treesitter.TreeSitterJavascript;
 import org.treesitter.TreeSitterPhp;
 import org.treesitter.TreeSitterPython;
 import org.treesitter.TreeSitterRuby;
-import org.treesitter.TreeSitterRust;
+// import org.treesitter.TreeSitterRust; // ⚠️ DISABLED — crashes JVM on Windows
 import org.treesitter.TreeSitterTypescript;
 
 import java.util.ArrayList;
@@ -59,9 +59,15 @@ public class UniversalAstParser {
         languageRegistry.put("go", new LanguageConfig(
                 new TreeSitterGo(), Arrays.asList("function_declaration", "method_declaration"), "{"
         ));
-        languageRegistry.put("rs", new LanguageConfig(
-                new TreeSitterRust(), Arrays.asList("function_item"), "{"
-        ));
+        // ⚠️ DISABLED — TreeSitterRust grammar crashes JVM on Windows with
+        // EXCEPTION_ACCESS_VIOLATION at x86_64-windows-tree-sitter.dll+0x61d2.
+        // Crash is instant on any .rs file (before timeout fires) at the same native
+        // offset every time — confirms a grammar DLL bug, not file content.
+        // Re-enable when a fixed tree-sitter-rust Windows build is available.
+        //
+        // languageRegistry.put("rs", new LanguageConfig(
+        //         new TreeSitterRust(), Arrays.asList("function_item"), "{"
+        // ));
         LanguageConfig cppConfig = new LanguageConfig(
                 new TreeSitterCpp(), Arrays.asList("function_definition"), "{"
         );
@@ -95,13 +101,40 @@ public class UniversalAstParser {
 
         try {
             parser.setLanguage(config.getLanguage());
+
+            // 🔥 CRASH PREVENTION: Set a parse timeout. If tree-sitter exceeds this budget
+            // on a pathological file (deeply nested, huge, or binary-looking content),
+            // parseString() returns null instead of crashing the JVM via native code.
+            // 500ms is generous for any legitimate source file.
+            parser.setTimeoutMicros(500_000L); // 500ms
+
             TSTree tree = parser.parseString(null, content);
+
+            // 🔥 FIX: parseString() can return null (e.g. encoding issues, binary content
+            // detected as code, or tree-sitter internal limits). Calling getRootNode() on
+            // a null TSTree invokes ts_tree_root_node(0) in native code → JVM crash.
+            if (tree == null) {
+                log.warn("tree-sitter returned null TSTree for {} file — skipping", fileExtension);
+                return functions;
+            }
+
             TSNode rootNode = tree.getRootNode();
+
+            // Also guard against a valid TSTree that wraps a null root (edge case in
+            // tree-sitter's C API when the input causes an internal parse failure).
+            if (rootNode == null || rootNode.isNull()) {
+                log.warn("tree-sitter returned null root node for {} file — skipping", fileExtension);
+                return functions;
+            }
 
             walkTreeAndExtractFunctions(rootNode, content, config, functions);
 
         } catch (Exception e) {
             log.warn("Failed to parse {} file natively. Error: {}", fileExtension, e.getMessage());
+        } finally {
+            // TSParser has no close() — it uses a Cleaner finalizer internally.
+            // reset() releases the language reference and parser state eagerly.
+            parser.reset();
         }
 
         return functions;

@@ -24,4 +24,6 @@ public interface CommitFileChangeRepository
     """)
     List<HotspotDTO> findHotspotsByRepositoryId(@Param("repositoryId") Long repositoryId);
 
+    long countByCommit_RepositoryId(Long repositoryId);
+
 }

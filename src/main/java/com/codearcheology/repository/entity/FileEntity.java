@@ -14,7 +14,8 @@ import java.time.LocalDateTime;
 public class FileEntity {
 
     @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    @GeneratedValue(strategy = GenerationType.SEQUENCE, generator = "file_entity_seq")
+    @SequenceGenerator(name = "file_entity_seq", sequenceName = "file_entity_id_seq", allocationSize = 500)
     private Long id;
 
     @Column(name = "repository_id", nullable = false)

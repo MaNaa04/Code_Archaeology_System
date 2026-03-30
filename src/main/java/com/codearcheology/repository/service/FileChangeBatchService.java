@@ -49,15 +49,19 @@ public class FileChangeBatchService {
             FileEntity fileEntity = fileCache.get(targetPath);
 
             if (fileEntity == null) {
-                // New file - add to batch
-                fileEntity = new FileEntity();
-                fileEntity.setRepositoryId(repositoryId);
-                fileEntity.setFilePath(targetPath);
-                fileEntity.setFirstCommitId(commit.getId());
-                fileEntity.setCreatedAt(java.time.LocalDateTime.now());
+                FileEntity newFile = new FileEntity();
+                newFile.setRepositoryId(repositoryId);
+                newFile.setFilePath(targetPath);
+                newFile.setFirstCommitId(commit.getId());
+                newFile.setCreatedAt(java.time.LocalDateTime.now());
 
-                newFiles.add(fileEntity);
-                fileCache.put(fileEntity.getFilePath(), fileEntity);
+                FileEntity existing = fileCache.putIfAbsent(newFile.getFilePath(), newFile);
+                if (existing == null) {
+                    fileEntity = newFile;
+                    newFiles.add(newFile);
+                } else {
+                    fileEntity = existing;
+                }
             }
 
             // Always update last commit
@@ -117,15 +121,19 @@ public class FileChangeBatchService {
             FileEntity fileEntity = fileCache.get(targetPath);
 
             if (fileEntity == null) {
-                // New file - add to batch
-                fileEntity = new FileEntity();
-                fileEntity.setRepositoryId(repositoryId);
-                fileEntity.setFilePath(targetPath);
-                fileEntity.setFirstCommitId(change.getCommit().getId());
-                fileEntity.setCreatedAt(java.time.LocalDateTime.now());
+                FileEntity newFile = new FileEntity();
+                newFile.setRepositoryId(repositoryId);
+                newFile.setFilePath(targetPath);
+                newFile.setFirstCommitId(change.getCommit().getId());
+                newFile.setCreatedAt(java.time.LocalDateTime.now());
 
-                newFiles.add(fileEntity);
-                fileCache.put(fileEntity.getFilePath(), fileEntity);
+                FileEntity existing = fileCache.putIfAbsent(newFile.getFilePath(), newFile);
+                if (existing == null) {
+                    fileEntity = newFile;
+                    newFiles.add(newFile);
+                } else {
+                    fileEntity = existing;
+                }
             }
 
             fileEntity.setLastCommitId(change.getCommit().getId());
@@ -142,5 +150,8 @@ public class FileChangeBatchService {
         // Step 3: Batch save all file changes
         commitFileChangeRepository.saveAll(changes);
         commitFileChangeRepository.flush();
+
+        // clear persistence context to release memory after large batch
+        entityManager.clear();
     }
 }

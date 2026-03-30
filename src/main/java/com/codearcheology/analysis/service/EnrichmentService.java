@@ -17,11 +17,17 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
+import org.springframework.beans.factory.annotation.Qualifier;
 
 @Service
 @Slf4j
@@ -33,6 +39,12 @@ public class EnrichmentService {
         private final IssueRepository issueRepository;
         private final RepositoryRepository repositoryRepository;
         private final CommitLinkingService commitLinkingService;
+
+        @Qualifier("taskExecutor")
+        private final Executor taskExecutor;
+
+        @Qualifier("linkingExecutor")
+        private final Executor linkingExecutor;
 
         // Extended regex patterns for comprehensive issue detection
         private static final Pattern ISSUE_PATTERN = Pattern.compile(
@@ -53,7 +65,7 @@ public class EnrichmentService {
                         if (status == EnrichmentStatus.FETCHING_PRS) {
                                 r.setEnrichmentStartedAt(LocalDateTime.now());
                                 r.setEnrichmentCompletedAt(null); // clear any stale value from previous run
-                        } else if (status == EnrichmentStatus.COMPLETED || status == EnrichmentStatus.FAILED) {
+                        } else if (status == EnrichmentStatus.COMPLETED || status == EnrichmentStatus.PARTIAL || status == EnrichmentStatus.FAILED) {
                                 r.setEnrichmentCompletedAt(LocalDateTime.now());
                         }
                         repositoryRepository.save(r);
@@ -79,6 +91,26 @@ public class EnrichmentService {
                 }
         }
 
+        /**
+         * Completes the enrichment pipeline by setting the final status based on warnings.
+         * If no warnings, sets COMPLETED. If warnings exist, sets PARTIAL and logs them.
+         *
+         * @param repoId   The repository ID
+         * @param warnings Thread-safe list of warning messages accumulated during the pipeline
+         */
+        private void completeEnrichment(Long repoId, List<String> warnings) {
+                if (warnings.isEmpty()) {
+                        setEnrichmentStatus(repoId, EnrichmentStatus.COMPLETED);
+                        // Note: setEnrichmentStatus already logs the status transition
+                } else {
+                        setEnrichmentStatus(repoId, EnrichmentStatus.PARTIAL);
+                        // Note: setEnrichmentStatus already logs the status transition
+                        log.warn("[EnrichmentStatus] repo={} — PARTIAL with {} warnings:",
+                                repoId, warnings.size());
+                        warnings.forEach(w -> log.warn("  • {}", w));
+                }
+        }
+
         // ─────────────────────────────────────────────────────────────────────────
         // PHASE 1 — Full ingestion (first-time clone)
         // ─────────────────────────────────────────────────────────────────────────
@@ -87,6 +119,11 @@ public class EnrichmentService {
                 log.info("Starting enrichment extraction for {}/{}", owner, repo);
 
                 Repository repoRef = repositoryRepository.getReferenceById(internalRepoId);
+
+                // Thread-safe list to accumulate non-fatal errors during the pipeline
+                List<String> pipelineWarnings = Collections.synchronizedList(new ArrayList<>());
+                AtomicLong prCount = new AtomicLong(0);
+                AtomicLong issueCount = new AtomicLong(0);
 
                 // ── Status: FETCHING_PRS ──────────────────────────────────────────────
                 setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
@@ -102,24 +139,34 @@ public class EnrichmentService {
                                                 .createdAt(dto.getCreatedAt())
                                                 .mergedAt(dto.getMergedAt())
                                                 .build())
-                                .flatMap(pr -> Mono.fromCallable(() -> prRepository.save(pr))
-                                                .subscribeOn(Schedulers.boundedElastic())
-                                                .onErrorResume(e -> {
-                                                        log.warn("Failed to save PR #{}: {}", pr.getPrID(), e.getMessage());
-                                                        return Mono.empty();
-                                                }))
-                                .count()
+                                .buffer(500)
+                                .flatMap(batch -> Mono.fromCallable(() -> {
+                                        prRepository.saveAll(batch);
+                                        return batch.size();
+                                })
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .onErrorResume(e -> {
+                                        log.warn("Failed to save PR batch: {}", e.getMessage());
+                                        return Mono.just(0);
+                                }))
+                                .reduce(0, Integer::sum)
+                                .map(Long::valueOf)
                                 .doOnSuccess(count -> {
-                                        log.info("Saved {} PRs for {}/{}", count, owner, repo);
+                                        prCount.set(count);
+                                        log.info("[Enrichment] repo={} — fetched and saved {} PRs for {}/{}",
+                                                internalRepoId, count, owner, repo);
                                         // ── Status: FETCHING_ISSUES ───────────────────────────────────────
                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
                                         // Live PR count visible while issues are still loading
                                         updateCounts(internalRepoId, count.intValue(),
                                                         (int) issueRepository.countByRepository_Id(internalRepoId));
                                 })
-                                .doOnError(error -> log.error("Error during PR ingestion for {}/{}", owner, repo,
-                                                error))
-                                .onErrorReturn(0L);
+                                .onErrorResume(error -> {
+                                        String warning = "PR fetch failed: " + error.getMessage();
+                                        log.error("[Enrichment] repo={} — {}", internalRepoId, warning);
+                                        pipelineWarnings.add(warning);
+                                        return Mono.just(0L);
+                                });
 
                 // Step 2: Fetch and save all Issues
                 Mono<Long> issueIngestion = gitHubApiClient.fetchIssuesForRepo(owner, repo)
@@ -131,35 +178,57 @@ public class EnrichmentService {
                                                 .state(dto.getState())
                                                 .createdAt(dto.getCreatedAt())
                                                 .build())
-                                .flatMap(issue -> Mono.fromCallable(() -> issueRepository.save(issue))
-                                                .subscribeOn(Schedulers.boundedElastic())
-                                                .onErrorResume(e -> {
-                                                        log.warn("Failed to save issue #{}: {}", issue.getIssueId(), e.getMessage());
-                                                        return Mono.empty();
-                                                }))
-                                .count()
-                                .doOnSuccess(count -> log.info("Saved {} issues for {}/{}", count, owner,
-                                                repo))
-                                .doOnError(error -> log.error("Error during Issue ingestion for {}/{}", owner, repo,
-                                                error))
-                                .onErrorReturn(0L);
+                                .buffer(500)
+                                .flatMap(batch -> Mono.fromCallable(() -> {
+                                        issueRepository.saveAll(batch);
+                                        return batch.size();
+                                })
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .onErrorResume(e -> {
+                                        log.warn("Failed to save Issue batch: {}", e.getMessage());
+                                        return Mono.just(0);
+                                }))
+                                .reduce(0, Integer::sum)
+                                .map(Long::valueOf)
+                                .doOnSuccess(count -> {
+                                        issueCount.set(count);
+                                        log.info("[Enrichment] repo={} — fetched and saved {} issues for {}/{}",
+                                                internalRepoId, count, owner, repo);
+                                })
+                                .onErrorResume(error -> {
+                                        String warning = "Issue fetch failed: " + error.getMessage();
+                                        log.error("[Enrichment] repo={} — {}", internalRepoId, warning);
+                                        pipelineWarnings.add(warning);
+                                        return Mono.just(0L);
+                                });
 
                 // Step 3: Wait for BOTH to complete, then trigger linking — no Thread, no sleep
                 Mono.when(prIngestion, issueIngestion)
                                 .then(Mono.fromRunnable(() -> {
+                                        // Log summary before linking
+                                        log.info("[Enrichment] repo={} — PR/Issue fetch phase complete. PRs={}, Issues={}, warnings={}",
+                                                internalRepoId, prCount.get(), issueCount.get(), pipelineWarnings.size());
+
                                         // ── Status: LINKING ──────────────────────────────────────────────
                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
                                         log.info("PR and Issue ingestion complete. Starting commit linking for {}/{}",
                                                         owner, repo);
-                                        commitLinkingService.linkCommitsToIssues(internalRepoId);
-                                        commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId);
 
-                                        // ── Final counts + Status: COMPLETED ────────────────────────────
+                                        CompletableFuture<Void> issueLinking = CompletableFuture.runAsync(
+                                            () -> commitLinkingService.linkCommitsToIssues(internalRepoId), linkingExecutor);
+                                        CompletableFuture<Void> prLinking = CompletableFuture.runAsync(
+                                            () -> commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId, pipelineWarnings), linkingExecutor);
+
+                                        CompletableFuture.allOf(issueLinking, prLinking).join();
+
+                                        // ── Final counts + Status: COMPLETED or PARTIAL ─────────────────
                                         int finalPrCount = (int) prRepository.countByRepository_Id(internalRepoId);
                                         int finalIssueCount = (int) issueRepository
                                                         .countByRepository_Id(internalRepoId);
                                         updateCounts(internalRepoId, finalPrCount, finalIssueCount);
-                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.COMPLETED);
+
+                                        // Set final status based on warnings
+                                        // completeEnrichment(internalRepoId, pipelineWarnings);
                                 }))
                                 .subscribeOn(Schedulers.boundedElastic())
                                 .subscribe(
@@ -170,8 +239,11 @@ public class EnrichmentService {
                                                         // ── Status: FAILED ───────────────────────────────────────────
                                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
                                                 },
-                                                () -> log.info("Enrichment pipeline completed successfully for {}/{}",
-                                                                owner, repo));
+                                                () -> {
+                                                        log.info("Enrichment pipeline completed successfully for {}/{}",
+                                                                owner, repo);
+                                                        completeEnrichment(internalRepoId, pipelineWarnings);
+                                                });
         }
 
         // ─────────────────────────────────────────────────────────────────────────
@@ -203,6 +275,11 @@ public class EnrichmentService {
                 ZonedDateTime sinceZdt = lastSync.atZone(ZoneOffset.UTC);
                 String sinceIso = sinceZdt.format(DateTimeFormatter.ISO_INSTANT);
 
+                // Thread-safe list to accumulate non-fatal errors during the pipeline
+                List<String> pipelineWarnings = Collections.synchronizedList(new ArrayList<>());
+                AtomicLong prDeltaCount = new AtomicLong(0);
+                AtomicLong issueDeltaCount = new AtomicLong(0);
+
                 // ── Status: FETCHING_PRS ──────────────────────────────────────────────
                 setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
 
@@ -230,7 +307,9 @@ public class EnrichmentService {
                                 .count()
                                 .map(Long::intValue)
                                 .doOnSuccess(count -> {
-                                        log.info("Delta PR upsert: {} PRs processed for {}/{}", count, owner, repo);
+                                        prDeltaCount.set(count);
+                                        log.info("[Enrichment] repo={} — delta PR upsert: {} PRs processed for {}/{}",
+                                                internalRepoId, count, owner, repo);
                                         // ── Status: FETCHING_ISSUES ───────────────────────────────────────
                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
                                         // Update running PR count so polling clients see live data
@@ -238,9 +317,12 @@ public class EnrichmentService {
                                                         (int) prRepository.countByRepository_Id(internalRepoId),
                                                         (int) issueRepository.countByRepository_Id(internalRepoId));
                                 })
-                                .doOnError(e -> log.error("Error during delta PR fetch for {}/{}: {}",
-                                                owner, repo, e.getMessage()))
-                                .onErrorReturn(0);
+                                .onErrorResume(e -> {
+                                        String warning = "Delta PR fetch failed: " + e.getMessage();
+                                        log.error("[Enrichment] repo={} — {}", internalRepoId, warning);
+                                        pipelineWarnings.add(warning);
+                                        return Mono.just(0);
+                                });
 
                 // ── Step 5b: Fetch delta Issues ────────────────────────────────────────
                 Mono<Integer> issueDelta = gitHubApiClient.fetchIssuesSince(owner, repo, sinceIso)
@@ -264,28 +346,45 @@ public class EnrichmentService {
                                 }))
                                 .count()
                                 .map(Long::intValue)
-                                .doOnSuccess(count -> log.info("Delta Issue upsert: {} issues processed for {}/{}",
-                                                count, owner, repo))
-                                .doOnError(e -> log.error("Error during delta Issue fetch for {}/{}: {}",
-                                                owner, repo, e.getMessage()))
-                                .onErrorReturn(0);
+                                .doOnSuccess(count -> {
+                                        issueDeltaCount.set(count);
+                                        log.info("[Enrichment] repo={} — delta Issue upsert: {} issues processed for {}/{}",
+                                                internalRepoId, count, owner, repo);
+                                })
+                                .onErrorResume(e -> {
+                                        String warning = "Delta Issue fetch failed: " + e.getMessage();
+                                        log.error("[Enrichment] repo={} — {}", internalRepoId, warning);
+                                        pipelineWarnings.add(warning);
+                                        return Mono.just(0);
+                                });
 
                 // ── Steps 6 & 7: Wait for both fetches, then re-link commits ──────────
                 Mono.when(prDelta, issueDelta)
                                 .then(Mono.fromRunnable(() -> {
+                                        // Log summary before linking
+                                        log.info("[Enrichment] repo={} — delta fetch phase complete. deltaPRs={}, deltaIssues={}, warnings={}",
+                                                internalRepoId, prDeltaCount.get(), issueDeltaCount.get(), pipelineWarnings.size());
+
                                         // ── Status: LINKING ──────────────────────────────────────────────
                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
                                         log.info("Delta PR/Issue save complete. Re-linking commits for {}/{}", owner,
                                                         repo);
-                                        commitLinkingService.linkCommitsToIssues(internalRepoId);
-                                        commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId);
 
-                                        // ── Final counts + Status: COMPLETED ────────────────────────────
+                                        CompletableFuture<Void> issueDeltaLinking = CompletableFuture.runAsync(
+                                            () -> commitLinkingService.linkCommitsToIssues(internalRepoId), linkingExecutor);
+                                        CompletableFuture<Void> prDeltaLinking = CompletableFuture.runAsync(
+                                            () -> commitLinkingService.linkCommitsToPullRequests(owner, repo, internalRepoId, pipelineWarnings), linkingExecutor);
+
+                                        CompletableFuture.allOf(issueDeltaLinking, prDeltaLinking).join();
+
+                                        // ── Final counts + Status: COMPLETED or PARTIAL ─────────────────
                                         int finalPrCount = (int) prRepository.countByRepository_Id(internalRepoId);
                                         int finalIssueCount = (int) issueRepository
                                                         .countByRepository_Id(internalRepoId);
                                         updateCounts(internalRepoId, finalPrCount, finalIssueCount);
-                                        setEnrichmentStatus(internalRepoId, EnrichmentStatus.COMPLETED);
+
+                                        // Set final status based on warnings
+                                        // completeEnrichment(internalRepoId, pipelineWarnings);
                                 }))
                                 .subscribeOn(Schedulers.boundedElastic())
                                 .subscribe(
@@ -296,9 +395,11 @@ public class EnrichmentService {
                                                         // ── Status: FAILED ───────────────────────────────────────────
                                                         setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
                                                 },
-                                                () -> log.info(
-                                                                "Delta enrichment pipeline completed successfully for {}/{}",
-                                                                owner, repo));
+                                                () -> {
+                                                        log.info("Delta enrichment pipeline completed successfully for {}/{}",
+                                                                owner, repo);
+                                                        completeEnrichment(internalRepoId, pipelineWarnings);
+                                                });
         }
 
         /**

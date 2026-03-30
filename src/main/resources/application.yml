@@ -7,6 +7,11 @@ spring:
     username: ${DB_USERNAME:dev}
     password: ${DB_PASSWORD:dev123}
     driver-class-name: org.postgresql.Driver
+    hikari:
+      maximum-pool-size: 25
+      minimum-idle: 5
+      connection-timeout: 30000
+      idle-timeout: 600000
 
 
   jpa:
@@ -45,14 +50,16 @@ spring:
   task:
     execution:
       pool:
-        core-size: 5
-        max-size: 10
-        queue-capacity: 100
+        core-size: 8
+        max-size: 16
+        queue-capacity: 200
 
 github:
   api:
     url: ${GITHUB_API_URL:https://api.github.com}
     token: ${GITHUB_API_TOKEN}
+  enrichment:
+    pr-commit-concurrency: 8
 
 server:
   port: ${SERVER_PORT:8080}
@@ -94,15 +101,16 @@ springdoc:
     default-model-expand-depth: 1
 
 # Maximum file size (in bytes) to parse for AST. 512000 = 500KB
-  app:
-    analysis:
-      max-file-size : 150000
+app:
+  analysis:
+    max-file-size: 150000
 
-  spring:
-    jpa:
-      properties:
-        hibernate:
-          jdbc:
-            batch_size: 0
-          order_inserts: true
+ingestion:
+  diff:
+    threads: 6
+    chunk-size: 1000
+    queue-capacity: 200
+  linking:
+    threads: 4
+    queue-capacity: 200
 

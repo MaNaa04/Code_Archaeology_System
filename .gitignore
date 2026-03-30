@@ -38,6 +38,7 @@ repos-storage/
 *.log
 logs/
 spring.log
+summarized_logs.txt
 
 # ===============================
 # Environment & Secrets

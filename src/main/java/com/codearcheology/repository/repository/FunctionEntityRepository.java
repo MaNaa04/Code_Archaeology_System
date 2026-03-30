@@ -17,6 +17,7 @@ public interface FunctionEntityRepository extends JpaRepository<FunctionEntity, 
 
     List<FunctionEntity> findByRepositoryIdAndFilePath(Long repositoryId, String filePath);
 
+    @org.springframework.transaction.annotation.Transactional
     @Modifying(clearAutomatically = true)
     @Query("DELETE FROM FunctionEntity f WHERE f.repository.id = :repoId")
     void deleteByRepositoryId(@Param("repoId") Long repoId);
