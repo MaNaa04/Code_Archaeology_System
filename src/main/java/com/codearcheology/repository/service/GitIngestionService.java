@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.util.FileSystemUtils;
+import org.eclipse.jgit.transport.RefSpec;
 
 import java.io.File;
 import java.nio.file.Path;
@@ -130,87 +131,108 @@ public class GitIngestionService {
 
     public Git cloneRepositoryBare(String repoUrl, Path repoDir) throws GitAPIException, IOException {
 
-    File repoFolder = repoDir.toFile();
+        File repoFolder = repoDir.toFile();
 
-    if (repoFolder.exists() && repoFolder.list() != null && repoFolder.list().length > 0) {
+        // Define the magic RefSpec that tells Git to download hidden GitHub PRs
+        RefSpec prRefSpec = new RefSpec("+refs/pull/*/head:refs/pull/*");
 
-        // ✅ STEP 1: Validate structure BEFORE trying to open
-        // This catches interrupted/partial clones (missing HEAD or config)
-        if (!isValidBareRepository(repoFolder)) {
-            throw new IllegalStateException(String.format(
-                "Repository directory exists but is incomplete (likely an interrupted clone). " +
-                "Critical files (HEAD, config) are missing. " +
-                "Please manually delete this directory and retry ingestion.%n" +
-                "Directory: %s",
-                repoFolder.getAbsolutePath()
-            ));
+        if (repoFolder.exists() && repoFolder.list() != null && repoFolder.list().length > 0) {
+
+            // STEP 1: Validate structure BEFORE trying to open
+            if (!isValidBareRepository(repoFolder)) {
+                throw new IllegalStateException(String.format(
+                        "Repository directory exists but is incomplete (likely an interrupted clone). " +
+                                "Critical files (HEAD, config) are missing. " +
+                                "Please manually delete this directory and retry ingestion.%n" +
+                                "Directory: %s",
+                        repoFolder.getAbsolutePath()
+                ));
+            }
+
+            // STEP 2: Structure is valid — now try opening it
+            log.info("Opening existing repository at {}", repoDir);
+            Git git;
+            try {
+                git = Git.open(repoFolder);
+            } catch (Exception e) {
+                throw new IllegalStateException(String.format(
+                        "Repository directory looks structurally valid but JGit could not open it. " +
+                                "It may be corrupted in a non-obvious way. " +
+                                "Please manually delete and retry.%n" +
+                                "Directory: %s%nCause: %s",
+                        repoFolder.getAbsolutePath(), e.getMessage()
+                ), e);
+            }
+
+            // STEP 3: Verify the remote URL matches what was requested
+            String existingRemoteUrl = git.getRepository()
+                    .getConfig()
+                    .getString("remote", "origin", "url");
+
+            if (existingRemoteUrl == null || existingRemoteUrl.isBlank()) {
+                git.close();
+                throw new IllegalStateException(String.format(
+                        "Repository has no remote URL configured in its config file. " +
+                                "Please manually delete this directory and retry.%n" +
+                                "Directory: %s",
+                        repoFolder.getAbsolutePath()
+                ));
+            }
+
+            String normalizedExisting  = normalizeGitUrl(existingRemoteUrl);
+            String normalizedRequested = normalizeGitUrl(repoUrl);
+
+            if (!normalizedExisting.equals(normalizedRequested)) {
+                git.close();
+                throw new IllegalStateException(String.format(
+                        "Repository URL mismatch. The existing clone belongs to a different repository.%n" +
+                                "Existing:  %s%n" +
+                                "Requested: %s%n" +
+                                "Please manually delete this directory and retry.%n" +
+                                "Directory: %s",
+                        existingRemoteUrl, repoUrl, repoFolder.getAbsolutePath()
+                ));
+            }
+
+            // ✅ All checks passed — fetch latest changes AND the hidden PRs
+            log.info("Fetching latest changes and PR metadata from remote...");
+            try {
+                git.fetch()
+                        .setRefSpecs(
+                                new RefSpec("+refs/heads/*:refs/heads/*"), // Keep normal branches updating
+                                new RefSpec("+refs/tags/*:refs/tags/*"),   // Keep normal tags updating
+                                prRefSpec                                  // Download the hidden PRs!
+                        )
+                        .call();
+            } catch (GitAPIException e) {
+                git.close();
+                throw e;
+            }
+            return git;
         }
 
-        // ✅ STEP 2: Structure is valid — now try opening it
-        log.info("Opening existing repository at {}", repoDir);
-        Git git;
-        try {
-            git = Git.open(repoFolder);
-        } catch (Exception e) {
-            throw new IllegalStateException(String.format(
-                "Repository directory looks structurally valid but JGit could not open it. " +
-                "It may be corrupted in a non-obvious way. " +
-                "Please manually delete and retry.%n" +
-                "Directory: %s%nCause: %s",
-                repoFolder.getAbsolutePath(), e.getMessage()
-            ), e);
-        }
+        // Fresh clone (directory doesn't exist yet)
+        log.info("Cloning repository and fetching PR metadata: {}", repoUrl);
 
-        // ✅ STEP 3: Verify the remote URL matches what was requested
-        String existingRemoteUrl = git.getRepository()
-                .getConfig()
-                .getString("remote", "origin", "url");
+        // We use fetch instead of clone here to get fine-grained control over RefSpecs
+        Git git = Git.init().setDirectory(repoFolder).setBare(true).call();
 
-        if (existingRemoteUrl == null || existingRemoteUrl.isBlank()) {
-            git.close();
-            throw new IllegalStateException(String.format(
-                "Repository has no remote URL configured in its config file. " +
-                "Please manually delete this directory and retry.%n" +
-                "Directory: %s",
-                repoFolder.getAbsolutePath()
-            ));
-        }
+        // Set the remote URL
+        git.getRepository().getConfig().setString("remote", "origin", "url", repoUrl);
+        git.getRepository().getConfig().save();
 
-        String normalizedExisting  = normalizeGitUrl(existingRemoteUrl);
-        String normalizedRequested = normalizeGitUrl(repoUrl);
+        // Fetch everything, including the hidden PRs
+        git.fetch()
+                .setRemote("origin")
+                .setRefSpecs(
+                        new RefSpec("+refs/heads/*:refs/heads/*"),
+                        new RefSpec("+refs/tags/*:refs/tags/*"),
+                        prRefSpec                                  // Download the hidden PRs!
+                )
+                .call();
 
-        if (!normalizedExisting.equals(normalizedRequested)) {
-            git.close();
-            throw new IllegalStateException(String.format(
-                "Repository URL mismatch. The existing clone belongs to a different repository.%n" +
-                "Existing:  %s%n" +
-                "Requested: %s%n" +
-                "Please manually delete this directory and retry.%n" +
-                "Directory: %s",
-                existingRemoteUrl, repoUrl, repoFolder.getAbsolutePath()
-            ));
-        }
-
-        // ✅ All checks passed — fetch latest changes
-        log.info("Fetching latest changes from remote...");
-        try {
-            git.fetch().call();
-        } catch (GitAPIException e) {
-            git.close();
-            throw e; // Let the caller handle network errors
-        }
         return git;
     }
-
-    // Fresh clone (directory doesn't exist yet)
-    log.info("Cloning repository: {}", repoUrl);
-    return Git.cloneRepository()
-            .setURI(repoUrl)
-            .setDirectory(repoFolder)
-            .setBare(true)
-            .setCloneAllBranches(false)
-            .call();
-}
 
     
 
