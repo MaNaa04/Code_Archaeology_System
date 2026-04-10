@@ -18,6 +18,11 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.Ref;
+import org.eclipse.jgit.lib.Repository;
+import java.io.File;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -137,15 +142,9 @@ public class CommitLinkingService {
     /**
      * Links commits to PRs using a two-pass strategy for maximum efficiency:
      * - Pass 1: Message-based linking (zero API calls) — covers merge + squash commits
-     * - Pass 2: API-based linking only for PRs that weren't linked in Pass 1 (rebased PRs)
-     * Called from the enrichment reactive pipeline on boundedElastic scheduler.
-     *
-     * @param owner        GitHub repository owner
-     * @param repo         GitHub repository name
-     * @param repositoryId Internal DB repository ID
-     * @param warnings     Thread-safe list to accumulate non-fatal warnings (nullable for backward compatibility)
+     * - Pass 2: Local JGit pointer linking (zero API calls) — reads hidden refs/pull/
      */
-    public void linkCommitsToPullRequests(String owner, String repo, Long repositoryId, List<String> warnings) {
+    public void linkCommitsToPullRequests(String owner, String repo, Long repositoryId, String clonePath, List<String> warnings) {
         log.info("[CommitLinking] repo={} — starting two-pass commit-PR linking for {}/{}", repositoryId, owner, repo);
         try {
             List<PullRequest> prs = pullRequestRepository.findByRepository_Id(repositoryId);
@@ -153,17 +152,16 @@ public class CommitLinkingService {
             log.info("[CommitLinking] repo={} — found {} PRs in DB", repositoryId, prs.size());
 
             if (prs.isEmpty()) {
-                log.warn("[CommitLinking] repo={} — SKIPPING PR linking: no PRs found in DB. " +
-                        "Check if GitHubApiClient.fetchPullRequestsForRepo() succeeded.", repositoryId);
+                log.warn("[CommitLinking] repo={} — SKIPPING PR linking: no PRs found in DB.", repositoryId);
                 return;
             }
 
-            // Pass 1: Fast message-based linking (zero API calls)
+            // Pass 1: Fast message-based linking
             int messageLinked = linkCommitsToPRsByMessage(repositoryId);
             log.info("[CommitLinking] repo={} — Pass 1 (message-based) completed: {} links created",
                     repositoryId, messageLinked);
 
-            // Pass 2: API-based linking for PRs that had 0 links from Pass 1
+            // Pass 2: LOCAL JGit linking for PRs that had 0 links from Pass 1
             Set<Long> linkedPrIds = commitPullRequestRepository.findLinkedPrIdsByRepoId(repositoryId);
 
             List<PullRequest> unlinkedPrs = prs.stream()
@@ -171,12 +169,13 @@ public class CommitLinkingService {
                     .collect(Collectors.toList());
 
             log.info("[CommitLinking] repo={} — {} PRs still unlinked after message pass, " +
-                    "fetching via API", repositoryId, unlinkedPrs.size());
+                    "fetching via local JGit refs", repositoryId, unlinkedPrs.size());
 
             if (!unlinkedPrs.isEmpty()) {
-                int apiLinked = linkCommitsToPRsByApi(owner, repo, repositoryId, unlinkedPrs, warnings);
-                log.info("[CommitLinking] repo={} — Pass 2 (API-based) completed: {} links created",
-                        repositoryId, apiLinked);
+                // CALL THE NEW LOCAL METHOD HERE
+                int localLinked = linkCommitsToPRsLocally(repositoryId, clonePath, unlinkedPrs);
+                log.info("[CommitLinking] repo={} — Pass 2 (Local JGit) completed: {} links created",
+                        repositoryId, localLinked);
             }
 
             log.info("[CommitLinking] repo={} — completed PR linking for {}/{}", repositoryId, owner, repo);
@@ -260,90 +259,78 @@ public class CommitLinkingService {
     }
 
     /**
-     * Pass 2: Links commits to PRs via GitHub API for PRs not covered by message parsing.
-     * Uses throttling to avoid rate limits and 504 errors.
-     *
-     * @param owner        GitHub repository owner
-     * @param repo         GitHub repository name
-     * @param repositoryId Internal DB repository ID
-     * @param unlinkedPrs  PRs that weren't linked in Pass 1
-     * @param warnings     Thread-safe list to accumulate non-fatal warnings (nullable)
-     * @return Number of links created
+     * Pass 2: Reads the PR pointers downloaded in Phase 1 directly from the local disk.
+     * ZERO API calls. Finishes in milliseconds.
      */
-    private int linkCommitsToPRsByApi(String owner, String repo, Long repositoryId,
-                                       List<PullRequest> unlinkedPrs, List<String> warnings) {
-        // Build short-hash → Commit map once
-        Map<String, Commit> commitByShortHash = commitRepository
-                .findByRepositoryId(repositoryId)
-                .stream()
-                .collect(Collectors.toMap(
-                        Commit::getShortHash,
-                        c -> c,
-                        (a, b) -> a // keep first on collision
-                ));
+    private int linkCommitsToPRsLocally(Long repositoryId, String clonePath, List<PullRequest> unlinkedPrs) {
+        log.info("[CommitLinking] repo={} — starting local JGit lookup for {} unlinked PRs", repositoryId, unlinkedPrs.size());
 
-        // Load existing PR links once
-        Set<String> existingLinks = commitPullRequestRepository
-                .findByCommit_RepositoryId(repositoryId)
+        // Build Hash -> Commit map once for fast lookup
+        Map<String, Commit> commitByHash = commitRepository.findByRepositoryId(repositoryId)
+                .stream()
+                .collect(Collectors.toMap(Commit::getCommitHash, c -> c, (a,b)->a));
+
+        // Load existing links
+        Set<String> existingLinks = commitPullRequestRepository.findByCommit_RepositoryId(repositoryId)
                 .stream()
                 .map(cpr -> cpr.getCommit().getId() + ":" + cpr.getPullRequest().getPrID())
                 .collect(Collectors.toSet());
 
-        AtomicInteger totalLinked = new AtomicInteger();
-        List<CommitPullRequest> buffer = Collections.synchronizedList(new ArrayList<>());
-        final int BATCH = 500;
+        // Build PR Number -> PullRequest entity map
+        Map<Long, PullRequest> unlinkedPrById = unlinkedPrs.stream()
+                .collect(Collectors.toMap(PullRequest::getPrID, pr -> pr));
 
-        // Throttle: process with delay to avoid 504s (20 req/s max)
-        Flux.fromIterable(unlinkedPrs)
-                .delayElements(Duration.ofMillis(50)) // 20 req/s max
-                .flatMap(pr -> gitHubApiClient.fetchPRCommits(owner, repo, (int) pr.getPrID())
-                        .delaySubscription(Duration.ofMillis(100))  // 4 concurrent × 100ms = ~40 req/sec
-                        .map(ghCommit -> ghCommit.getSha())
-                        .collectList()
-                        .flatMap(shas -> Mono.fromRunnable(() -> {
-                            for (String sha : shas) {
-                                if (sha == null || sha.length() < 7) continue;
-                                String shortSha = sha.substring(0, 7);
-                                Commit commit = commitByShortHash.get(shortSha);
-                                if (commit == null) continue;
+        int linkedCount = 0;
+        List<CommitPullRequest> buffer = new ArrayList<>();
 
-                                String key = commit.getId() + ":" + pr.getPrID();
-                                if (existingLinks.contains(key)) continue;
+        try (Repository localRepo = Git.open(new File(clonePath)).getRepository()) {
 
-                                buffer.add(CommitPullRequest.builder()
-                                        .commit(commit).pullRequest(pr).build());
-                                existingLinks.add(key);
-                                totalLinked.incrementAndGet();
+            // ✅ CHANGED: JGit returns a List<Ref>, not a Map
+            List<Ref> prRefs = localRepo.getRefDatabase().getRefsByPrefix("refs/pull/");
 
-                                // Flush when buffer is large enough
-                                if (buffer.size() >= BATCH) {
-                                    List<CommitPullRequest> toSave;
-                                    synchronized (buffer) {
-                                        toSave = new ArrayList<>(buffer);
-                                        buffer.clear();
-                                    }
-                                    commitPullRequestRepository.saveAll(toSave);
-                                }
-                            }
-                            log.debug("Linked commits to PR #{}", pr.getPrID());
-                        }).subscribeOn(Schedulers.boundedElastic()))
-                        .onErrorResume(e -> {
-                            String warning = "PR #" + pr.getPrID() + " link failed: " + e.getMessage();
-                            log.warn("[CommitLinking] {}", warning);
-                            if (warnings != null) {
-                                warnings.add(warning);
-                            }
-                            return Mono.empty();
-                        }), 4) // Reduced concurrency from 20 to 4 to avoid 504s
-                .then()
-                .block();
+            for (Ref ref : prRefs) {
+                // ref.getName() returns the full string like "refs/pull/13464/head"
+                String refName = ref.getName();
 
-        // Flush remainder
-        if (!buffer.isEmpty()) {
-            commitPullRequestRepository.saveAll(buffer);
+                // Strip the "refs/pull/" prefix (10 characters), then split by "/" to get the PR number
+                String prNumberStr = refName.substring(10).split("/")[0];
+
+                try {
+                    Long prNumber = Long.parseLong(prNumberStr);
+                    PullRequest pr = unlinkedPrById.get(prNumber);
+                    if (pr == null) continue; // We either already linked it, or didn't fetch it
+
+                    // Get the commit hash this PR points to
+                    String commitHash = ref.getObjectId().getName();
+                    Commit commit = commitByHash.get(commitHash);
+
+                    if (commit == null) continue; // Commit not in our DB
+
+                    String key = commit.getId() + ":" + pr.getPrID();
+                    if (existingLinks.contains(key)) continue;
+
+                    buffer.add(CommitPullRequest.builder().commit(commit).pullRequest(pr).build());
+                    existingLinks.add(key);
+                    linkedCount++;
+
+                    // Batch save
+                    if (buffer.size() >= 500) {
+                        commitPullRequestRepository.saveAll(buffer);
+                        buffer.clear();
+                    }
+                } catch (NumberFormatException ignored) {}
+            }
+
+            // Flush remainder
+            if (!buffer.isEmpty()) {
+                commitPullRequestRepository.saveAll(buffer);
+            }
+
+        } catch (Exception e) {
+            log.error("[CommitLinking] repo={} — Local JGit linking failed: {}", repositoryId, e.getMessage(), e);
         }
 
-        return totalLinked.get();
+        return linkedCount;
     }
 
     /**

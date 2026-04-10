@@ -1,6 +1,5 @@
 package com.codearcheology.analysis.service;
 
-import com.codearcheology.analysis.dto.GitHubCommitDto;
 import com.codearcheology.analysis.dto.GitHubIssueDto;
 import com.codearcheology.analysis.dto.GitHubPullRequestDto;
 import lombok.RequiredArgsConstructor;
@@ -105,36 +104,27 @@ public class GitHubApiClient {
                         sinceTime, owner, repo, e.getMessage()));
     }
 
-    public Flux<GitHubCommitDto> fetchPRCommits(String owner, String repo, int prNumber) {
-        log.info("Fetching all commits for PR #{} in {}/{}", prNumber, owner, repo);
-        String initialUrl = String.format("/repos/%s/%s/pulls/%d/commits?per_page=100", owner, repo, prNumber);
-
-        return fetchPaginated(initialUrl, GitHubCommitDto.class)
-                .doOnError(e -> log.error("Error fetching commits for PR #{} in {}/{}: {}", prNumber, owner, repo,
-                        e.getMessage()));
-    }
-
     /**
-     * Core reactive pagination loop with page-level checkpointing.
-     * Uses expand() to recursively fetch subsequent pages as long as a nextUrl exists.
-     * Tracks last successfully processed page so retries resume from the failed page.
+     * Core reactive pagination loop with ONE-PAGE PREFETCHING.
+     * We use prefetch(1) and limitRate(1) to ensure the Network is
+     * always exactly one page ahead of the Database workers.
      */
     private <T> Flux<T> fetchPaginated(String initialUrl, Class<T> responseType) {
-        AtomicInteger lastSavedPage = new AtomicInteger(0);
         String context = extractContextFromUrl(initialUrl);
 
         return fetchPageWithRetry(initialUrl, responseType, 1, context)
                 .expand(page -> {
                     if (page.nextUrl() == null) {
-                        return Mono.empty(); // Stop fetching when no "next" link is present
+                        return Mono.empty();
                     }
                     return fetchPageWithRetry(page.nextUrl(), responseType, page.pageNumber() + 1, context);
-                })
+                }, 1) // ✅ Prefetch 1 page in the expansion
+                .limitRate(1) // ✅ Keep the rate strictly to 1 page at a time (Safe for IP)
                 .doOnNext(page -> {
-                    lastSavedPage.set(page.pageNumber());
-                    log.debug("Successfully processed page {} for {}", page.pageNumber(), context);
+                    log.debug("Successfully received page {} for {}", page.pageNumber(), context);
                 })
-                .flatMapIterable(Page::items);
+                // ✅ Optimization: Flatten the pages while staying one-page ahead
+                .flatMapIterable(Page::items, 1);
     }
 
     /**
