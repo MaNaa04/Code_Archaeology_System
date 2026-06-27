@@ -24,6 +24,8 @@ buildNumber.properties
 .project
 .settings/
 bin/
+.kilo/
+.github/
 
 # ===============================
 # Repository Storage (CRITICAL)

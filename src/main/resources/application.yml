@@ -113,3 +113,9 @@ ingestion:
   linking:
     threads: 4
     queue-capacity: 200
+
+groq:
+  api:
+    key: ${GROQ_API_KEY}
+    url: https://api.groq.com/openai/v1/chat/completions
+    model: llama3-70b-8192
