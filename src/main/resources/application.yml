@@ -119,3 +119,22 @@ groq:
     key: ${GROQ_API_KEY}
     url: https://api.groq.com/openai/v1/chat/completions
     model: llama3-70b-8192
+
+# --- Kafka ---
+spring.kafka:
+  bootstrap-servers: localhost:9092
+  consumer:
+    group-id: code-archaeology-group
+    auto-offset-reset: earliest
+    key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+    value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+    properties:
+      spring.json.trusted.packages: com.codearcheology.query.dto
+  producer:
+    key-serializer: org.apache.kafka.common.serialization.StringSerializer
+    value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+kafka:
+  topic:
+    query-requests: query.requests
+    query-responses: query.responses

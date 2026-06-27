@@ -1,0 +1,314 @@
+# B2.3 Kafka Pipeline — Detailed Implementation Summary
+
+---
+
+## 1. The Big Picture: How B2.1 → B2.2 → B2.3 Connect
+
+Before diving into file-by-file details, here's the full story of what was built across all three modules and how they chain together.
+
+### Module Timeline
+
+```mermaid
+graph LR
+    A["B2.1<br/>Groq API Client"] --> B["B2.2<br/>PromptAssemblyService"]
+    B --> C["B2.3<br/>Kafka Pipeline"]
+    C --> D["B2.4<br/>SSE Controller<br/>(future)"]
+    
+    style A fill:#2d6a4f,color:#fff
+    style B fill:#40916c,color:#fff
+    style C fill:#52b788,color:#fff
+    style D fill:#95d5b2,color:#333
+```
+
+### What Each Module Does (Plain Language)
+
+| Module | Files Created | What It Does | Analogy |
+|---|---|---|---|
+| **B2.1** — Groq API Integration | [GroqConfig.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/config/GroqConfig.java), [WebClientConfig.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/config/WebClientConfig.java), [GroqApiClient.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/client/GroqApiClient.java), [GroqRequest.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/GroqRequest.java), [GroqResponse.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/GroqResponse.java), [Message.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/Message.java), [GroqApiException.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/shared/exception/GroqApiException.java) | Makes the raw HTTP call to the Groq/Llama AI model. Takes a list of `Message` objects, POSTs them to Groq's API, returns the AI's text answer as `Mono<String>`. | **The chef** — you hand it a recipe, it cooks and gives you the dish |
+| **B2.2** — PromptAssemblyService | [PromptAssemblyService.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/service/PromptAssemblyService.java), [PromptAssemblyServiceImpl.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/service/PromptAssemblyServiceImpl.java), [QueryRequest.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/QueryRequest.java) | The brain. Takes a `QueryRequest`, pulls relevant commits from the database via `ContextBuilderService`, fetches file hotspots via `CommitService`, assembles a carefully crafted prompt (system message + user message with context), and hands it to `GroqApiClient`. | **The sous chef** — gathers ingredients (database context), writes the recipe (prompt), and hands it to the chef |
+| **B2.3** — Kafka Pipeline | [KafkaConfig.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/config/KafkaConfig.java), [QueryResponse.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/QueryResponse.java), [QueryProducer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/QueryProducer.java), [QueryConsumer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/QueryConsumer.java), [ResponseProducer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/ResponseProducer.java), [ResponseConsumer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/ResponseConsumer.java) | Adds asynchronous message-driven wiring. Instead of calling `PromptAssemblyService` directly and waiting, requests are dropped onto a Kafka topic. A background worker picks them up, processes them, and puts results on another topic. | **The order ticket system** — waiter writes a ticket, drops it in the queue, kitchen picks it up when ready, puts the finished dish on the pickup shelf |
+
+### How They Chain Together at Runtime
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          B2.3 — Kafka Pipeline                             │
+│                                                                             │
+│  [Caller]                                                                   │
+│     │                                                                       │
+│     │  QueryProducer.publish(QueryRequest)                                  │
+│     ▼                                                                       │
+│  ╔═══════════════════╗                                                      │
+│  ║  query.requests   ║  ◄── Kafka topic (3 partitions)                     │
+│  ╚═══════════════════╝                                                      │
+│     │                                                                       │
+│     │  @KafkaListener                                                       │
+│     ▼                                                                       │
+│  QueryConsumer.consume(QueryRequest)                                        │
+│     │                                                                       │
+│     │  ┌──────────────────────────────────────────────────────────────┐     │
+│     │  │               B2.2 — PromptAssemblyService                   │     │
+│     │  │                                                              │     │
+│     │  │  1. Translate QueryRequest → ContextQuery                    │     │
+│     │  │  2. Call ContextBuilderService (search commits in DB/JGit)   │     │
+│     │  │  3. Call CommitService.getHotspots (churn data)              │     │
+│     │  │  4. Assemble List<Message> (system prompt + user prompt)     │     │
+│     │  │  5. ┌────────────────────────────────────────────────┐       │     │
+│     │  │     │  B2.1 — GroqApiClient                          │       │     │
+│     │  │     │  POST messages to Groq API → get AI answer     │       │     │
+│     │  │     └────────────────────────────────────────────────┘       │     │
+│     │  │  6. Return Mono<String> (the AI answer)                      │     │
+│     │  └──────────────────────────────────────────────────────────────┘     │
+│     │                                                                       │
+│     │  .block() → unwrap the Mono to get the String answer                  │
+│     │                                                                       │
+│     │  Wrap in QueryResponse (sessionId, answer, status, timestamp)         │
+│     │                                                                       │
+│     │  ResponseProducer.publish(QueryResponse)                              │
+│     ▼                                                                       │
+│  ╔═══════════════════╗                                                      │
+│  ║  query.responses  ║  ◄── Kafka topic (3 partitions)                     │
+│  ╚═══════════════════╝                                                      │
+│     │                                                                       │
+│     │  @KafkaListener                                                       │
+│     ▼                                                                       │
+│  ResponseConsumer.consume(QueryResponse)                                    │
+│     │                                                                       │
+│     ▼                                                                       │
+│  log.info() now  /  SSE push in B2.4                                        │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Planning Documents vs Implementation — File-by-File Comparison
+
+There were **two planning documents**:
+- [B2_Kafka_file_list.md](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/devB_impl_MD_files/B2_Kafka_file_list.md) — high-level file list with descriptions
+- [B2_3_Kafka_Pipeline_Prompt.md](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/devB_impl_MD_files/B2_3_Kafka_Pipeline_Prompt.md) — detailed implementation prompt with exact code templates
+
+---
+
+### File 1: `pom.xml` — MODIFY
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| Dependency | `spring-kafka` | `spring-kafka` | ✅ Exact |
+| Version | No version (BOM inherited) | No version (BOM inherited) | ✅ Exact |
+| GroupId | `org.springframework.kafka` | `org.springframework.kafka` | ✅ Exact |
+
+**Actual diff** ([pom.xml L85-89](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/pom.xml#L85-L89)):
+```xml
+<!-- Kafka -->
+<dependency>
+    <groupId>org.springframework.kafka</groupId>
+    <artifactId>spring-kafka</artifactId>
+</dependency>
+```
+
+> [!NOTE]
+> Placed before the Test dependency block, maintaining the existing grouping style in the pom.
+
+---
+
+### File 2: `application.yml` — MODIFY
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| `bootstrap-servers` | `localhost:9092` | `localhost:9092` | ✅ Exact |
+| `consumer.group-id` | `code-archaeology-group` | `code-archaeology-group` | ✅ Exact |
+| `consumer.auto-offset-reset` | `earliest` | `earliest` | ✅ Exact |
+| `key-deserializer` | `StringDeserializer` | `StringDeserializer` | ✅ Exact |
+| `value-deserializer` | `JsonDeserializer` | `JsonDeserializer` | ✅ Exact |
+| `trusted.packages` | `com.codearcheology.query.dto` | `com.codearcheology.query.dto` | ✅ Exact |
+| `key-serializer` | `StringSerializer` | `StringSerializer` | ✅ Exact |
+| `value-serializer` | `JsonSerializer` | `JsonSerializer` | ✅ Exact |
+| Topic names | `query.requests` / `query.responses` | `query.requests` / `query.responses` | ✅ Exact |
+
+**Implementation note**: Used `spring.kafka:` as a flat key (line 124) instead of nesting under the existing `spring:` root key. Both forms are equivalent in YAML — Spring Boot resolves them identically. This avoids accidentally merging with the existing `spring:` block at line 1 and is actually safer.
+
+---
+
+### File 3: `docker-compose.yml` — MODIFY (not in original plan)
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| In B2_Kafka_file_list.md | ❌ Not mentioned | ✅ Added | **Addition** |
+| In B2_3_Kafka_Pipeline_Prompt.md | ❌ Not mentioned | ✅ Added | **Addition** |
+| Image | — | `apache/kafka:3.8.0` | KRaft mode, per user request |
+| Mode | — | KRaft (no Zookeeper) | Per user request |
+
+> [!IMPORTANT]
+> This was **not in either planning document** but was identified as a gap during the review phase. Without a Kafka broker in docker-compose, the application would fail to connect at startup. The user provided the exact KRaft configuration to use.
+
+---
+
+### File 4: `QueryRequest.java` — MODIFY
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| New field | `private String sessionId;` | `private String sessionId;` | ✅ Exact |
+| Comment | `// UUID string, generated by SSE controller (future step)` | `/** UUID string, generated by SSE controller (B2.4) to correlate request → response. */` | ✅ Enhanced (Javadoc instead of inline comment) |
+| Existing fields preserved | Required | `repositoryId`, `userQuestion`, `keywords`, `filePaths`, `searchStrings` all untouched | ✅ |
+| Field placement | After existing fields (implied) | After `repositoryId`, before `userQuestion` | ✅ |
+
+---
+
+### File 5: `KafkaConfig.java` — NEW
+
+| Aspect | Planned (Prompt doc) | Planned (File list doc) | Implemented | Match? |
+|---|---|---|---|---|
+| Package | `com.codearcheology.config` | `com.codearcheology.config` | `com.codearcheology.config` | ✅ Exact |
+| Annotation | `@Configuration` | — | `@Configuration` | ✅ Exact |
+| Topic 1 bean | `queryRequestsTopic`, 3 partitions, 1 replica | Same | Same | ✅ Exact |
+| Topic 2 bean | `queryResponsesTopic`, 3 partitions, 1 replica | Same | Same | ✅ Exact |
+| Topic name injection | `@Value("${kafka.topic.query-requests}")` | — | `@Value("${kafka.topic.query-requests}")` | ✅ Exact |
+| Factory beans | **No** — Spring Boot auto-configures | **Yes** — file list says "Configures ProducerFactory... ConsumerFactory..." | **No** factories | ⚠️ See below |
+
+> [!NOTE]
+> **Deliberate deviation from [B2_Kafka_file_list.md](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/devB_impl_MD_files/B2_Kafka_file_list.md) (lines 52-54)**: The file list document says KafkaConfig should "Configure `ProducerFactory`" and "Configure `ConsumerFactory`". However, the **more detailed** [B2_3_Kafka_Pipeline_Prompt.md](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/devB_impl_MD_files/B2_3_Kafka_Pipeline_Prompt.md) (line 99) explicitly says: *"No ConsumerFactory or ProducerFactory beans — Spring Boot auto-configures from application.yml"*. The implementation follows the prompt doc (the more authoritative/detailed plan), and this is the correct approach — factory beans would be redundant because all serializer/deserializer config is already in `application.yml`.
+
+---
+
+### File 6: `QueryResponse.java` — NEW
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| Package | `com.codearcheology.query.dto` | `com.codearcheology.query.dto` | ✅ Exact |
+| Annotations | `@Data @Builder @NoArgsConstructor @AllArgsConstructor` | `@Data @Builder @NoArgsConstructor @AllArgsConstructor` | ✅ Exact |
+| `sessionId` | `String` | `String` | ✅ |
+| `response` | `String` | `String` | ✅ |
+| `status` | `String` ("SUCCESS" / "ERROR") | `String` ("SUCCESS" / "ERROR") | ✅ |
+| `errorMessage` | `String`, non-null only on error | `String`, non-null only on error | ✅ |
+| `timestamp` | `long`, System.currentTimeMillis() | `long` | ✅ |
+| Jackson-serializable | Required, no custom ObjectMapper | All primitive/String fields — compliant | ✅ |
+
+---
+
+### File 7: `QueryProducer.java` — NEW
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| Package | `com.codearcheology.query.kafka` | `com.codearcheology.query.kafka` | ✅ Exact |
+| Annotations | `@Service @Slf4j` | `@Service @Slf4j` | ✅ Exact |
+| Injected template | `KafkaTemplate<String, QueryRequest>` | `KafkaTemplate<String, QueryRequest>` | ✅ Exact |
+| Topic injection | `@Value("${kafka.topic.query-requests}")` | `@Value("${kafka.topic.query-requests}")` | ✅ Exact |
+| Method signature | `public void publish(QueryRequest request)` | `public void publish(QueryRequest request)` | ✅ Exact |
+| Message key | `request.getRepositoryId().toString()` | `request.getRepositoryId().toString()` | ✅ Exact |
+| Log message | `"Publishing QueryRequest for repositoryId={}, sessionId={}"` | `"Publishing QueryRequest for repositoryId={}, sessionId={}"` | ✅ Exact |
+
+---
+
+### File 8: `QueryConsumer.java` — NEW
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| Package | `com.codearcheology.query.kafka` | `com.codearcheology.query.kafka` | ✅ Exact |
+| Annotations | `@Service @Slf4j` | `@Service @Slf4j` | ✅ Exact |
+| Listener topics | `${kafka.topic.query-requests}` | `${kafka.topic.query-requests}` | ✅ Exact |
+| Listener groupId | `${spring.kafka.consumer.group-id}` | `${spring.kafka.consumer.group-id}` | ✅ Exact |
+| `.block()` call | `promptAssemblyService.assemble(request).block()` | `promptAssemblyService.assemble(request).block()` | ✅ Exact |
+| Success path | Build QueryResponse with SUCCESS, publish | Build QueryResponse with SUCCESS, publish | ✅ Exact |
+| GroqApiException catch | Catch first, log error, publish ERROR response | Catch first, log error, publish ERROR response | ✅ Exact |
+| Exception catch | Catch second, log with stacktrace, publish ERROR response | Catch second, log with stacktrace, publish ERROR response | ✅ Exact |
+| Exception import | `com.codearcheology.shared.exception.GroqApiException` | `com.codearcheology.shared.exception.GroqApiException` | ✅ Exact |
+| Error message format | `"Groq API error: " + e.getMessage()` | `"Groq API error: " + e.getMessage()` | ✅ Exact |
+
+> This file follows the plan's code template nearly character-for-character. The exception handling structure — catch `GroqApiException` (specific) first, catch `Exception` (general) second, never let exceptions escape — matches exactly.
+
+---
+
+### File 9: `ResponseProducer.java` — NEW
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| Package | `com.codearcheology.query.kafka` | `com.codearcheology.query.kafka` | ✅ Exact |
+| Annotations | `@Service @Slf4j` | `@Service @Slf4j` | ✅ Exact |
+| Injected template | `KafkaTemplate<String, QueryResponse>` | `KafkaTemplate<String, QueryResponse>` | ✅ Exact |
+| Topic injection | `@Value("${kafka.topic.query-responses}")` | `@Value("${kafka.topic.query-responses}")` | ✅ Exact |
+| Method signature | `public void publish(QueryResponse response)` | `public void publish(QueryResponse response)` | ✅ Exact |
+| Message key | `response.getSessionId()` | `response.getSessionId()` | ✅ Exact |
+| Log message | `"Publishing QueryResponse for sessionId={}, status={}"` | `"Publishing QueryResponse for sessionId={}, status={}"` | ✅ Exact |
+| Separation rationale | "independently testable" | Javadoc states same | ✅ |
+
+---
+
+### File 10: `ResponseConsumer.java` — NEW
+
+| Aspect | Planned | Implemented | Match? |
+|---|---|---|---|
+| Package | `com.codearcheology.query.kafka` | `com.codearcheology.query.kafka` | ✅ Exact |
+| Annotations | `@Service @Slf4j` | `@Service @Slf4j` | ✅ Exact |
+| Listener topics | `${kafka.topic.query-responses}` | `${kafka.topic.query-responses}` | ✅ Exact |
+| Listener groupId | `${spring.kafka.consumer.group-id}` | `${spring.kafka.consumer.group-id}` | ✅ Exact |
+| Current behaviour | Log at INFO | Log at INFO | ✅ Exact |
+| Log message | `"Received QueryResponse for sessionId={}, status={}"` | `"Received QueryResponse for sessionId={}, status={}"` | ✅ Exact |
+| TODO comment | `// TODO B2.4: route to QuerySessionManager sink by sessionId` | `// TODO B2.4: route to QuerySessionManager sink by sessionId` | ✅ Exact |
+| SSE code commented | `sinkManager.getSink(...).tryEmitNext(...)` | `sinkManager.getSink(...).tryEmitNext(...)` | ✅ Exact |
+
+---
+
+## 3. Constraints & Style Rules Compliance
+
+The prompt document specified 7 constraints. Here's how each was met:
+
+| Rule | Requirement | Compliance | Evidence |
+|---|---|---|---|
+| Logging | `@Slf4j` throughout — no manual Logger declarations | ✅ | All 4 kafka classes + KafkaConfig use `@Slf4j`, zero `LoggerFactory.getLogger()` calls |
+| Config injection | `@Value` only — no `@ConfigurationProperties` | ✅ | Topic names and group-id all injected via `@Value`. No `@ConfigurationProperties` class exists |
+| DTOs | Lombok: `@Data @Builder @NoArgsConstructor @AllArgsConstructor` | ✅ | Both [QueryRequest](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/QueryRequest.java) and [QueryResponse](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/QueryResponse.java) use exactly these 4 annotations |
+| KafkaTemplate | No `@Qualifier` needed | ✅ | Neither [QueryProducer](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/QueryProducer.java) nor [ResponseProducer](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/ResponseProducer.java) use `@Qualifier` |
+| KafkaConfig scope | `NewTopic` beans only — no factory beans | ✅ | [KafkaConfig.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/config/KafkaConfig.java) has exactly 2 beans, both `NewTopic`. No `ProducerFactory` or `ConsumerFactory` |
+| ResponseConsumer | Must not need modification in B2.4 | ✅ | SSE wiring is a commented-out `TODO` — B2.4 will inject `sinkManager` and uncomment, no structural change |
+| Exception handling | Exceptions must never escape `QueryConsumer` | ✅ | [QueryConsumer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/QueryConsumer.java) has `catch (GroqApiException)` + `catch (Exception)` — nothing can escape |
+
+---
+
+## 4. What Was Added Beyond the Plan
+
+| Addition | Reason |
+|---|---|
+| [docker-compose.yml](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/docker-compose.yml) — Kafka service | Gap identified during review. Without a running broker, the app can't start. Used `apache/kafka:3.8.0` in KRaft mode per user's specification |
+| Javadoc on all classes | Plan only specified log messages and field comments. Implementation adds full Javadoc explaining the class's role in the pipeline, why `.block()` is safe, and how B2.4 wiring will work |
+| Constructor injection | Plan implied `@Autowired` (didn't specify). Implementation uses explicit constructor injection (Spring best practice, aligns with `PromptAssemblyServiceImpl` which uses `@RequiredArgsConstructor`) |
+
+---
+
+## 5. File Count Comparison
+
+| | Plan (B2_Kafka_file_list.md) | Plan (B2_3_Kafka_Pipeline_Prompt.md) | Implemented |
+|---|---|---|---|
+| Modified files | 2 (pom.xml, application.yml) | 2 (pom.xml, application.yml) | **4** (+docker-compose.yml, +QueryRequest.java) |
+| New files | 6 | 6 | **6** |
+| Total operations | 8 | 8 | **10** |
+
+> [!NOTE]
+> The prompt document listed `QueryRequest.java` as a MODIFY in the "Prior Module Contracts" section but did not count it in the "8 total" file operations count. The implementation correctly modified it. `docker-compose.yml` was not in either plan but was necessary infrastructure.
+
+---
+
+## 6. What's Next — B2.4 SSE Controller
+
+The pipeline is now fully wired but has no way for a user to **trigger** it or **receive** results. B2.4 will add:
+
+1. **An SSE REST endpoint** — user sends a query via HTTP, gets back a `sessionId`, and subscribes to an SSE stream
+2. **QuerySessionManager** — maintains a map of `sessionId → Sinks.Many<String>` to route responses to the right SSE stream
+3. **Wire into ResponseConsumer** — uncomment the TODO line to push responses into the SSE sink
+
+```
+  [Browser]  ──POST /query──▶  [SSE Controller]
+                                    │
+                                    │ 1. Generate sessionId
+                                    │ 2. Create SSE sink
+                                    │ 3. QueryProducer.publish(request)
+                                    │ 4. Return SseEmitter
+                                    ▼
+                              ═══ Kafka Pipeline (B2.3) ═══
+                                    │
+                                    ▼
+                              [ResponseConsumer]
+                                    │
+                                    │ sinkManager.getSink(sessionId).tryEmitNext(answer)
+                                    ▼
+  [Browser]  ◀──SSE stream──  [SseEmitter pushes answer]
+```
