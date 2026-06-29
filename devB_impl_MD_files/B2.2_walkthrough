@@ -1,0 +1,199 @@
+# B2.2 Implementation Walkthrough
+
+## What We Built
+
+Two files, one job: **take a user's question about a codebase, gather evidence, and get an AI answer.**
+
+---
+
+## The Big Picture (Restaurant Analogy)
+
+Think of the whole system like a restaurant kitchen:
+
+```
+Customer places order          →  QueryRequest arrives (JSON)
+      ↓
+Chef reads the ticket          →  PromptAssemblyServiceImpl.assemble()
+      ↓
+Chef grabs ingredients:
+  🥩 Searches the pantry       →  ContextBuilderService finds relevant commits
+  🌡️ Checks temperature board  →  CommitService finds hotspot files
+      ↓
+Chef plates the dish           →  buildMessages() formats everything nicely
+      ↓
+Waiter delivers to customer    →  GroqApiClient sends to AI, returns answer
+```
+
+---
+
+## File 1: PromptAssemblyServiceImpl — The Chef
+
+[PromptAssemblyServiceImpl.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/service/PromptAssemblyServiceImpl.java)
+
+### What it does in plain English
+
+When a user asks "Why does the auth module keep breaking?", this class:
+
+1. **Searches for relevant commits** — takes the keywords from the question, asks the existing `ContextBuilderService` to search the database. Gets back commits, diffs, function names — all scored and ranked.
+
+2. **Gets hotspot files** — asks `CommitService` "which files have been changed the most?" These are the files that churn a lot and might be structurally risky.
+
+3. **Builds two messages for the AI:**
+   - A **system message** — tells the AI "you are a code archaeology expert, reason from evidence, don't make stuff up"
+   - A **user message** — contains the evidence (commits, hotspots, function names) followed by the actual question
+
+4. **Sends to Groq** — fires the messages to the AI and returns the answer.
+
+### The tricky part: blocking vs reactive
+
+Here's the problem: `ContextBuilderService` and `CommitService` talk to PostgreSQL. Database queries are **blocking** — they wait for the database to respond. But our app uses **WebFlux** (reactive), which runs on a very small number of threads that must never be blocked.
+
+The solution:
+
+```java
+Mono.fromCallable(() -> {
+    // all the blocking database calls happen here
+})
+.subscribeOn(Schedulers.boundedElastic())  // ← runs on a separate thread pool
+.flatMap(messages -> groqApiClient.sendPrompt(messages));  // ← back to reactive
+```
+
+In simple terms: "Hey Spring, run this blocking work on a special thread pool designed for slow operations, then when it's done, chain it back into the reactive world."
+
+### Token budget — why we limit everything
+
+The AI (Groq running LLaMA) has a context window of ~8192 tokens. If we dump 50 commits with full diffs, we blow past that limit and the request fails. So we carefully limit:
+
+| Section | Limit | Why |
+|---|---|---|
+| Recent commits | 5 | Enough to show patterns, not overflow |
+| Hotspot files | 10 | Most-churned files, brief format |
+| Code evidence | 3 | Just function names, no source code |
+| Diffs | File paths only | Raw diffs eat thousands of tokens |
+| Function bodies | Names only | Source code is too verbose |
+
+### What the AI actually receives
+
+```
+=== REPOSITORY EVIDENCE ===
+
+RECENT COMMITS (top 5):
+- [a1b2c3d4] Fix auth token refresh — John (2026-06-15)
+  Changed files: AuthService.java, TokenValidator.java
+- [e5f6g7h8] Add rate limiting — Jane (2026-06-14)
+  Changed files: RateLimiter.java
+
+HOTSPOT FILES (most changed):
+- src/main/java/AuthService.java (847 changes)
+- src/main/java/UserDAO.java (392 changes)
+
+RELEVANT CODE EVIDENCE:
+Commit: a1b2c3d4... — Fix auth token refresh
+Functions touched: refreshToken, validateExpiry
+
+=== USER QUESTION ===
+Why does the auth module keep breaking?
+```
+
+The AI then answers based purely on this evidence — not from its general training data.
+
+---
+
+## File 2: QueryController — The Testing Door
+
+[QueryController.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/controller/QueryController.java)
+
+### What it does
+
+One endpoint: `POST /api/query/ask`. It exists so we can test B2.2 right now with curl or Postman, before Kafka (B2.3) and SSE (B2.5) are built.
+
+```
+curl -X POST http://localhost:8080/api/query/ask \
+  -H "Content-Type: application/json" \
+  -d '{
+    "repositoryId": 1,
+    "userQuestion": "Why does the auth module keep breaking?",
+    "keywords": ["auth", "authentication"],
+    "filePaths": [],
+    "searchStrings": []
+  }'
+```
+
+This controller is temporary — B2.5 will add a proper SSE streaming controller that replaces it.
+
+---
+
+## What We Did NOT Touch
+
+These existing files were used but never modified:
+
+| File | Module | Role |
+|---|---|---|
+| [ContextBuilderService.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/context/service/ContextBuilderService.java) | devA - context | Does the actual commit searching |
+| [CommitService.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/repository/service/CommitService.java) | devA - repository | Provides hotspot data |
+| [GroqApiClient.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/client/GroqApiClient.java) | B2.1 - query | Fires the HTTP call to Groq |
+| [PromptAssemblyService.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/service/PromptAssemblyService.java) | B2.1 - query | The interface we implemented |
+
+---
+
+## Corrections Made From the Original Prompt
+
+The B2.2 planning document had 3 field-name mismatches. We used the **actual** field names from the codebase:
+
+| Prompt said | Actual code | Where |
+|---|---|---|
+| `scoredCommit` | `commit` | `CommitContext.getCommit()` |
+| `functionSnippets` | `functions` | `CommitContext.getFunctions()` |
+| `sha` / `message` | `commitHash` / `commitMessage` | `ScoredCommit` fields |
+
+Also, `CommitContext`, `FileDiff`, and `FunctionSnippet` are **inner classes** of `ContextResult`, not standalone classes. So we use `ContextResult.CommitContext`, etc.
+
+---
+
+## How This Connects to Other Modules
+
+```
+                    ┌─ B2.3 (Kafka) ──────────────┐
+                    │  Consumes QueryRequest       │
+                    │  from "query.requests" topic  │
+                    │  Calls assemble() on it       │
+                    └──────────────┬───────────────┘
+                                   │
+                                   ▼
+  ┌─────────────────────────────────────────────────┐
+  │  PromptAssemblyServiceImpl.assemble()    [B2.2] │
+  │                                                 │
+  │  ContextBuilderService ──→ evidence             │
+  │  CommitService ──→ hotspots                     │
+  │  buildMessages() ──→ List<Message>              │
+  │  GroqApiClient ──→ Mono<String> (AI answer)     │
+  └──────────────────────────┬──────────────────────┘
+                             │
+                             ▼
+                    ┌─ B2.5 (SSE) ────────────────┐
+                    │  Streams the answer to the   │
+                    │  frontend in real-time        │
+                    └──────────────────────────────┘
+                             │
+                             ▼
+                    ┌─ B2.7 (Redis) ───────────────┐
+                    │  Wraps assemble() with cache  │
+                    │  key = "hotspots:{repoId}"   │
+                    │  TTL = 6 hours               │
+                    └──────────────────────────────┘
+```
+
+---
+
+## Verification Checklist
+
+- [x] `PromptAssemblyServiceImpl` implements `PromptAssemblyService` interface
+- [x] Uses `Schedulers.boundedElastic()` — no blocking on reactive threads
+- [x] `HotspotDTO` imported from `com.codearcheology.repository.dto` (correct package)
+- [x] Null-safe — empty `enrichedCommits` or `hotspots` produces placeholder text, not `NullPointerException`
+- [x] No `.block()` calls anywhere
+- [x] System message present in every Groq call
+- [x] Token budget enforced: max 5 recent commits, max 10 hotspots, max 3 evidence commits
+- [x] No raw diff content in prompt — file paths only
+- [x] No function bodies in prompt — function names only
+- [x] `QueryController` provides `POST /api/query/ask` for testing

@@ -20,6 +20,14 @@ public class GlobalExceptionHandler {
         return new ResponseEntity<>(response, HttpStatus.NOT_FOUND);
     }
 
+    @ExceptionHandler(GroqApiException.class)
+    public ResponseEntity<ApiResponse<Void>> handleGroqApiException(
+            GroqApiException ex, WebRequest request) {
+        ApiResponse<Void> response = ApiResponse.error("Groq API error: " + ex.getMessage());
+        // 502 Bad Gateway — our server failed to get a valid response from an upstream API
+        return new ResponseEntity<>(response, HttpStatus.BAD_GATEWAY);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ApiResponse<Void>> handleGlobalException(
             Exception ex, WebRequest request) {
@@ -27,3 +35,4 @@ public class GlobalExceptionHandler {
         return new ResponseEntity<>(response, HttpStatus.INTERNAL_SERVER_ERROR);
     }
 }
+
