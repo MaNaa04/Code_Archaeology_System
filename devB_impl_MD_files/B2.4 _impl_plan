@@ -1,0 +1,134 @@
+# B2.4 SSE Streaming — Implementation Plan
+
+## Summary
+
+Wire the client-facing SSE endpoint that ties the entire async pipeline together. A user POSTs a query, gets back a real-time SSE stream with status messages and the AI answer. Redis caching short-circuits Kafka on repeat queries.
+
+---
+
+## File Operations (8 total)
+
+```
+NEW     src/main/java/com/codearcheology/query/util/HashUtil.java
+NEW     src/main/java/com/codearcheology/query/manager/QuerySessionManager.java
+NEW     src/main/java/com/codearcheology/query/controller/ChatController.java
+MODIFY  src/main/java/com/codearcheology/query/dto/QueryRequest.java       ← add cacheKey field
+MODIFY  src/main/java/com/codearcheology/query/dto/QueryResponse.java      ← add cacheKey field
+MODIFY  src/main/java/com/codearcheology/query/kafka/QueryConsumer.java    ← pass cacheKey through
+MODIFY  src/main/java/com/codearcheology/query/kafka/ResponseConsumer.java ← SSE push + Redis write
+MODIFY  src/main/java/com/codearcheology/query/controller/QueryController.java ← @Deprecated
+```
+
+---
+
+## Proposed Changes
+
+### Utility
+
+#### [NEW] HashUtil.java
+- Package: `com.codearcheology.query.util`
+- Static `sha256(String input)` method using `MessageDigest`
+- Returns lowercase hex-encoded digest
+- No annotations (pure utility class)
+
+---
+
+### DTOs
+
+#### [MODIFY] [QueryRequest.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/QueryRequest.java)
+- Add `private String cacheKey;` — computed by ChatController before Kafka publish, passed through the pipeline
+
+#### [MODIFY] [QueryResponse.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/dto/QueryResponse.java)
+- Add `private String cacheKey;` — copied from QueryRequest by QueryConsumer, used by ResponseConsumer for Redis write
+
+---
+
+### Session Management
+
+#### [NEW] QuerySessionManager.java
+- Package: `com.codearcheology.query.manager`
+- `@Component @Slf4j`
+- `ConcurrentHashMap<String, Sinks.Many<String>>` as registry
+- Three methods: `createSession(sessionId)`, `pushToSession(sessionId, message)`, `completeSession(sessionId)`
+- `Sinks.many().unicast().onBackpressureBuffer()` — one subscriber per session
+
+---
+
+### Controller
+
+#### [NEW] ChatController.java
+- Package: `com.codearcheology.query.controller`
+- `@RestController @RequestMapping("/api/chat") @Slf4j`
+- `POST /api/chat/stream` → `Flux<ServerSentEvent<String>>`
+- Logic:
+  1. Generate `sessionId = UUID.randomUUID().toString()`
+  2. Compute `cacheKey = "query:" + HashUtil.sha256(repositoryId + userQuestion)`
+  3. Create sink, register in `QuerySessionManager`
+  4. Emit "Received query", "Checking cache..."
+  5. Redis check — hit → emit cached answer → complete sink → return Flux
+  6. Miss → emit "Processing..." → set cacheKey on request → `QueryProducer.publish()` → return Flux (stays open)
+
+> [!IMPORTANT]
+> Uses `getUserQuestion()` (not `getQuestion()`). Cache-hit path calls `sessionManager.completeSession()` only (no separate `tryEmitComplete()`).
+
+---
+
+### Kafka Pipeline (pass-through changes)
+
+#### [MODIFY] [QueryConsumer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/QueryConsumer.java)
+- In the SUCCESS path: copy `request.getCacheKey()` into the `QueryResponse` builder (`.cacheKey(request.getCacheKey())`)
+- No other structural changes
+
+#### [MODIFY] [ResponseConsumer.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/kafka/ResponseConsumer.java)
+- Add injections: `QuerySessionManager`, `RedisTemplate<String, Object>`
+- Replace method body:
+  - SUCCESS: push answer to sink → write to Redis with 30-day TTL using `response.getCacheKey()` → complete session
+  - ERROR: push error message to sink → complete session (no Redis write on errors)
+
+---
+
+### Deprecation
+
+#### [MODIFY] [QueryController.java](file:///d:/Code_Archeaology_Systems/Code_Archaeology_System/src/main/java/com/codearcheology/query/controller/QueryController.java)
+- Add `@Deprecated` annotation on the class — nothing depends on it, but it's still useful for testing without Kafka/SSE
+
+---
+
+## cacheKey Data Flow (Option A)
+
+```
+ChatController                     QueryConsumer                 ResponseConsumer
+     │                                  │                              │
+     │ compute cacheKey                 │                              │
+     │ set on QueryRequest              │                              │
+     │                                  │                              │
+     ├─── Kafka query.requests ────────▶│                              │
+     │                                  │ copy cacheKey                │
+     │                                  │ from request → response      │
+     │                                  │                              │
+     │                                  ├── Kafka query.responses ────▶│
+     │                                  │                              │ use cacheKey
+     │                                  │                              │ for Redis write
+```
+
+---
+
+## Execution Order
+
+1. `HashUtil.java` — no dependencies
+2. `QueryRequest.java` — add `cacheKey`
+3. `QueryResponse.java` — add `cacheKey`
+4. `QuerySessionManager.java` — depends on nothing
+5. `ChatController.java` — depends on 1, 2, 4
+6. `QueryConsumer.java` — depends on 2, 3
+7. `ResponseConsumer.java` — depends on 3, 4
+8. `QueryController.java` — just add `@Deprecated`
+
+---
+
+## Verification Plan
+
+### Manual Verification
+- Confirm Maven compiles cleanly
+- With Kafka + Redis running: POST to `/api/chat/stream`, observe SSE events
+- Repeat same query — second call should return cached response without hitting Kafka

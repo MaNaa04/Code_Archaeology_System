@@ -28,7 +28,6 @@ import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.lib.ObjectId;
 
-
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -42,7 +41,6 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
-
 @Service
 @Slf4j
 @RequiredArgsConstructor
@@ -55,16 +53,12 @@ public class GitIngestionService {
     @Qualifier("diffExecutor")
     private final Executor diffExecutor;
 
-  
-
     @Value("${ingestion.diff.chunk-size:1000}")
     private int diffChunkSize;
 
     private static final int FULL_THRESHOLD = 50_000;
     private static final int SMART_THRESHOLD = 300_000;
     private static final int COUNT_LIMIT = 350_000; // early stop for huge repos
-
-
 
     /**
      * Returns the storage path for a repository URL without creating it.
@@ -79,7 +73,8 @@ public class GitIngestionService {
      * This ensures the same URL always maps to the same directory,
      * regardless of database ID - making it cloud-safe and idempotent.
      * 
-     * NOTE: Does NOT create the directory on disk — lets JGit create it during clone.
+     * NOTE: Does NOT create the directory on disk — lets JGit create it during
+     * clone.
      */
     public Path computeStoragePath(String repoUrl) {
 
@@ -100,8 +95,8 @@ public class GitIngestionService {
         // Extract owner/repo for readability (e.g., "netdata-netdata")
         String[] parts = normalized.split("/");
         String readablePart = parts.length >= 2
-            ? parts[parts.length - 2] + "-" + parts[parts.length - 1]
-            : parts[parts.length - 1];
+                ? parts[parts.length - 2] + "-" + parts[parts.length - 1]
+                : parts[parts.length - 1];
 
         // Add short hash suffix for uniqueness (handles edge cases)
         String hash = Integer.toHexString(normalized.hashCode());
@@ -113,21 +108,20 @@ public class GitIngestionService {
     }
 
     private boolean isValidBareRepository(File repoFolder) {
-    boolean hasHead    = new File(repoFolder, "HEAD").isFile();
-    boolean hasConfig  = new File(repoFolder, "config").isFile();
-    boolean hasObjects = new File(repoFolder, "objects").isDirectory();
-    boolean hasRefs    = new File(repoFolder, "refs").isDirectory();
+        boolean hasHead = new File(repoFolder, "HEAD").isFile();
+        boolean hasConfig = new File(repoFolder, "config").isFile();
+        boolean hasObjects = new File(repoFolder, "objects").isDirectory();
+        boolean hasRefs = new File(repoFolder, "refs").isDirectory();
 
-    if (!hasHead || !hasConfig) {
-        log.warn("Incomplete bare repo at {}. Missing: {}{}",
-            repoFolder,
-            hasHead    ? "" : "HEAD ",
-            hasConfig  ? "" : "config");
+        if (!hasHead || !hasConfig) {
+            log.warn("Incomplete bare repo at {}. Missing: {}{}",
+                    repoFolder,
+                    hasHead ? "" : "HEAD ",
+                    hasConfig ? "" : "config");
+        }
+
+        return hasHead && hasConfig && hasObjects && hasRefs;
     }
-
-    return hasHead && hasConfig && hasObjects && hasRefs;
-}
-
 
     public Git cloneRepositoryBare(String repoUrl, Path repoDir) throws GitAPIException, IOException {
 
@@ -145,8 +139,7 @@ public class GitIngestionService {
                                 "Critical files (HEAD, config) are missing. " +
                                 "Please manually delete this directory and retry ingestion.%n" +
                                 "Directory: %s",
-                        repoFolder.getAbsolutePath()
-                ));
+                        repoFolder.getAbsolutePath()));
             }
 
             // STEP 2: Structure is valid — now try opening it
@@ -160,8 +153,7 @@ public class GitIngestionService {
                                 "It may be corrupted in a non-obvious way. " +
                                 "Please manually delete and retry.%n" +
                                 "Directory: %s%nCause: %s",
-                        repoFolder.getAbsolutePath(), e.getMessage()
-                ), e);
+                        repoFolder.getAbsolutePath(), e.getMessage()), e);
             }
 
             // STEP 3: Verify the remote URL matches what was requested
@@ -175,11 +167,10 @@ public class GitIngestionService {
                         "Repository has no remote URL configured in its config file. " +
                                 "Please manually delete this directory and retry.%n" +
                                 "Directory: %s",
-                        repoFolder.getAbsolutePath()
-                ));
+                        repoFolder.getAbsolutePath()));
             }
 
-            String normalizedExisting  = normalizeGitUrl(existingRemoteUrl);
+            String normalizedExisting = normalizeGitUrl(existingRemoteUrl);
             String normalizedRequested = normalizeGitUrl(repoUrl);
 
             if (!normalizedExisting.equals(normalizedRequested)) {
@@ -190,8 +181,7 @@ public class GitIngestionService {
                                 "Requested: %s%n" +
                                 "Please manually delete this directory and retry.%n" +
                                 "Directory: %s",
-                        existingRemoteUrl, repoUrl, repoFolder.getAbsolutePath()
-                ));
+                        existingRemoteUrl, repoUrl, repoFolder.getAbsolutePath()));
             }
 
             // ✅ All checks passed — fetch latest changes AND the hidden PRs
@@ -200,8 +190,8 @@ public class GitIngestionService {
                 git.fetch()
                         .setRefSpecs(
                                 new RefSpec("+refs/heads/*:refs/heads/*"), // Keep normal branches updating
-                                new RefSpec("+refs/tags/*:refs/tags/*"),   // Keep normal tags updating
-                                prRefSpec                                  // Download the hidden PRs!
+                                new RefSpec("+refs/tags/*:refs/tags/*"), // Keep normal tags updating
+                                prRefSpec // Download the hidden PRs!
                         )
                         .call();
             } catch (GitAPIException e) {
@@ -227,20 +217,18 @@ public class GitIngestionService {
                 .setRefSpecs(
                         new RefSpec("+refs/heads/*:refs/heads/*"),
                         new RefSpec("+refs/tags/*:refs/tags/*"),
-                        prRefSpec                                  // Download the hidden PRs!
+                        prRefSpec // Download the hidden PRs!
                 )
                 .call();
 
         return git;
     }
 
-    
-
     public void processRepository(String repoUrl, Long repositoryId, Runnable onCommitsIngested) throws Exception {
 
         // 🔥 Compute path WITHOUT creating directory — let JGit create it during clone
         Path repoDir = computeStoragePath(repoUrl);
-        
+
         // Ensure parent root directory exists (but not the repo directory itself)
         Path root = Path.of(storageConfig.getPath());
         if (!Files.exists(root)) {
@@ -262,8 +250,8 @@ public class GitIngestionService {
             }
 
             // 🔥 Incremental Ingestion — Find latest stored commit
-            Optional<Commit> latestStoredCommitOpt =
-                    commitRepository.findTopByRepositoryIdOrderByCommitDateDesc(repositoryId);
+            Optional<Commit> latestStoredCommitOpt = commitRepository
+                    .findTopByRepositoryIdOrderByCommitDateDesc(repositoryId);
 
             String latestStoredHash = latestStoredCommitOpt
                     .map(Commit::getCommitHash)
@@ -285,7 +273,7 @@ public class GitIngestionService {
 
                     // 🔥 If refresh mode and we hit existing commit → STOP WALK
                     if (latestStoredHash != null &&
-                        commit.getName().equals(latestStoredHash)) {
+                            commit.getName().equals(latestStoredHash)) {
 
                         log.info("Reached existing commit {} - stopping incremental walk",
                                 latestStoredHash.substring(0, 8));
@@ -302,8 +290,8 @@ public class GitIngestionService {
 
             // 🔥 STEP 1.5 — Decide mode AFTER collection and apply filtering
             IngestionMode mode = commitList.size() < FULL_THRESHOLD ? IngestionMode.FULL
-                               : commitList.size() < SMART_THRESHOLD ? IngestionMode.SMART
-                               : IngestionMode.ARCHITECTURE;
+                    : commitList.size() < SMART_THRESHOLD ? IngestionMode.SMART
+                            : IngestionMode.ARCHITECTURE;
 
             log.info("Estimated commit count: {}, Selected ingestion mode: {}", commitList.size(), mode);
 
@@ -335,16 +323,13 @@ public class GitIngestionService {
             List<Commit> savedCommits = commitBatchService.saveCommitsInBatches(
                     repositoryId,
                     commitList,
-                    commitToBranchMap
-            );
+                    commitToBranchMap);
 
             // 🔥 STEP 2.5 — Build commit cache from returned commits (zero DB queries)
-            Map<String, Commit> commitCache =
-                    savedCommits.stream()
-                            .collect(Collectors.toMap(
-                                    Commit::getCommitHash,
-                                    c -> c
-                            ));
+            Map<String, Commit> commitCache = savedCommits.stream()
+                    .collect(Collectors.toMap(
+                            Commit::getCommitHash,
+                            c -> c));
 
             log.info("Commit cache initialized with {} commits", commitCache.size());
 
@@ -354,8 +339,7 @@ public class GitIngestionService {
                     .collect(Collectors.toConcurrentMap(
                             FileEntity::getFilePath,
                             f -> f,
-                            (a, b) -> a
-                    ));
+                            (a, b) -> a));
 
             log.info("File cache initialized with {} existing files", fileCache.size());
 
@@ -371,32 +355,35 @@ public class GitIngestionService {
 
                 for (DiffResult result : allResults) {
                     globalBuffer.addAll(result.changes());
-                    if (result.commit() != null) modifiedCommits.add(result.commit());
+                    if (result.commit() != null)
+                        modifiedCommits.add(result.commit());
                     if (globalBuffer.size() >= GLOBAL_BATCH_LIMIT) {
                         fileChangeBatchService.saveAllChanges(repositoryId, globalBuffer, fileCache);
                         globalBuffer.clear();
                     }
                 }
-                
+
                 if (!globalBuffer.isEmpty()) {
                     fileChangeBatchService.saveAllChanges(repositoryId, globalBuffer, fileCache);
                 }
-                
+
                 if (!modifiedCommits.isEmpty()) {
-                    // ✅ Batch in chunks of 2000 — don't hold 21k entities dirty then flush all at once
+                    // ✅ Batch in chunks of 2000 — don't hold 21k entities dirty then flush all at
+                    // once
                     partitionList(modifiedCommits, 2000).forEach(batch -> {
                         commitRepository.saveAll(batch);
                         commitRepository.flush();
                     });
                 }
-                
+
                 log.info("Updated {} commits with churn metrics", modifiedCommits.size());
 
             } else {
                 log.info("ARCHITECTURE mode: Skipping file-level storage");
             }
 
-            // ✅ NOW fire callback — all FileEntity rows committed and visible to parseHeadCommit()
+            // ✅ NOW fire callback — all FileEntity rows committed and visible to
+            // parseHeadCommit()
             if (onCommitsIngested != null) {
                 onCommitsIngested.run();
             }
@@ -404,7 +391,8 @@ public class GitIngestionService {
         } // Close Git try-with-resources - repository kept for reuse
     }
 
-    record DiffResult(Commit commit, List<CommitFileChange> changes) {}
+    record DiffResult(Commit commit, List<CommitFileChange> changes) {
+    }
 
     private List<DiffResult> processDiffsInParallel(
             List<RevCommit> commitList,
@@ -420,12 +408,13 @@ public class GitIngestionService {
                     List<DiffResult> results = new ArrayList<>();
                     // ✅ Each thread gets its OWN DiffFormatter + RevWalk — thread-safe
                     try (DiffFormatter df = new DiffFormatter(org.eclipse.jgit.util.io.DisabledOutputStream.INSTANCE);
-                         RevWalk localWalk = new RevWalk(gitRepo)) {
+                            RevWalk localWalk = new RevWalk(gitRepo)) {
                         df.setRepository(gitRepo);
                         df.setDetectRenames(true);
 
                         for (RevCommit commit : chunk) {
-                            if (commit.getParentCount() == 0) continue;
+                            if (commit.getParentCount() == 0)
+                                continue;
                             try {
                                 RevCommit parent = localWalk.parseCommit(commit.getParent(0).getId());
                                 List<DiffEntry> diffs = df.scan(parent.getTree(), commit.getTree());
@@ -452,7 +441,8 @@ public class GitIngestionService {
                                         totalAdded += added;
                                         totalDeleted += deleted;
                                     } catch (Exception e) {
-                                        change.setLinesAdded(0); change.setLinesDeleted(0);
+                                        change.setLinesAdded(0);
+                                        change.setLinesDeleted(0);
                                     }
                                     changes.add(change);
                                 }
@@ -464,7 +454,7 @@ public class GitIngestionService {
                                 }
                                 results.add(new DiffResult(entity, changes));
                             } catch (Exception e) {
-                                log.warn("Diff failed for {}: {}", commit.getName().substring(0,8), e.getMessage());
+                                log.warn("Diff failed for {}: {}", commit.getName().substring(0, 8), e.getMessage());
                             }
                         }
                     } catch (Exception e) {
@@ -481,7 +471,8 @@ public class GitIngestionService {
 
     private <T> List<List<T>> partitionList(List<T> list, int chunkSize) {
         List<List<T>> partitions = new ArrayList<>();
-        if (list == null || list.isEmpty()) return partitions;
+        if (list == null || list.isEmpty())
+            return partitions;
         int size = Math.max(1, chunkSize);
         for (int i = 0; i < list.size(); i += size) {
             partitions.add(list.subList(i, Math.min(list.size(), i + size)));
@@ -492,20 +483,22 @@ public class GitIngestionService {
     /**
      * Normalizes Git URLs for comparison.
      * Handles variations like:
-     *   - https://github.com/foo/bar.git
-     *   - https://github.com/foo/bar
-     *   - git@github.com:foo/bar.git
+     * - https://github.com/foo/bar.git
+     * - https://github.com/foo/bar
+     * - git@github.com:foo/bar.git
      * All normalize to: github.com/foo/bar
      */
     private String normalizeGitUrl(String url) {
-        if (url == null) return "";
+        if (url == null)
+            return "";
         String normalized = url.toLowerCase().trim();
 
         // Remove protocol
         normalized = normalized.replaceFirst("^https?://", "");
         normalized = normalized.replaceFirst("^git@", "");
 
-        // Convert SSH format (github.com:user/repo) to path format (github.com/user/repo)
+        // Convert SSH format (github.com:user/repo) to path format
+        // (github.com/user/repo)
         normalized = normalized.replace(":", "/");
 
         // Remove .git suffix

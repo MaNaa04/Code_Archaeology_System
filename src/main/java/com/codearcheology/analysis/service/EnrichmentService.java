@@ -14,6 +14,7 @@ import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.internal.storage.file.FileRepository;
 import org.eclipse.jgit.internal.storage.file.GC;
 import org.springframework.stereotype.Service;
+
 import reactor.core.publisher.Mono;
 import reactor.core.scheduler.Schedulers;
 
@@ -44,6 +45,7 @@ public class EnrichmentService {
     private final IssueRepository issueRepository;
     private final RepositoryRepository repositoryRepository;
     private final CommitLinkingService commitLinkingService;
+    private final EnrichmentPersistenceService enrichmentPersistence;
 
     // ✅ ADD THIS LINE (Keep all other fields as they are)
     @jakarta.persistence.PersistenceContext
@@ -63,40 +65,13 @@ public class EnrichmentService {
     // Private helper — atomically update enrichment status in DB
     // ─────────────────────────────────────────────────────────────────────────
 
-    private void setEnrichmentStatus(Long repoId, EnrichmentStatus status) {
-        try {
-            Repository r = repositoryRepository.findById(repoId).orElseThrow();
-            r.setEnrichmentStatus(status);
-            if (status == EnrichmentStatus.FETCHING_PRS) {
-                r.setEnrichmentStartedAt(LocalDateTime.now());
-                r.setEnrichmentCompletedAt(null); // clear any stale value from previous run
-            } else if (status == EnrichmentStatus.COMPLETED || status == EnrichmentStatus.PARTIAL || status == EnrichmentStatus.FAILED) {
-                r.setEnrichmentCompletedAt(LocalDateTime.now());
-            }
-            repositoryRepository.save(r);
-            log.info("[EnrichmentStatus] repo={} → {}", repoId, status);
-        } catch (Exception e) {
-            log.error("[EnrichmentStatus] Failed to persist status {} for repo {}: {}", status, repoId,
-                    e.getMessage());
-        }
-    }
 
-    private void updateCounts(Long repoId, int prCount, int issueCount) {
-        try {
-            Repository r = repositoryRepository.findById(repoId).orElseThrow();
-            r.setPrCount(prCount);
-            r.setIssueCount(issueCount);
-            repositoryRepository.save(r);
-        } catch (Exception e) {
-            log.error("[EnrichmentStatus] Failed to update counts for repo {}: {}", repoId, e.getMessage());
-        }
-    }
 
     private void completeEnrichment(Long repoId, List<String> warnings) {
         if (warnings.isEmpty()) {
-            setEnrichmentStatus(repoId, EnrichmentStatus.COMPLETED);
+            enrichmentPersistence.setEnrichmentStatus(repoId, EnrichmentStatus.COMPLETED);
         } else {
-            setEnrichmentStatus(repoId, EnrichmentStatus.PARTIAL);
+            enrichmentPersistence.setEnrichmentStatus(repoId, EnrichmentStatus.PARTIAL);
             log.warn("[EnrichmentStatus] repo={} — PARTIAL with {} warnings:",
                     repoId, warnings.size());
             warnings.forEach(w -> log.warn("  • {}", w));
@@ -134,7 +109,7 @@ public class EnrichmentService {
         AtomicLong issueCount = new AtomicLong(0);
 
         // ── Status: FETCHING_PRS ──────────────────────────────────────────────
-        setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
+        enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
 
         // Step 1: Fetch and save all PRs (Optimized with Parallel Processing)
         Mono<Long> prIngestion = gitHubApiClient.fetchPullRequestsForRepo(owner, repo)
@@ -167,8 +142,8 @@ public class EnrichmentService {
                 .doOnSuccess(count -> {
                     prCount.set(count);
                     log.info("[Enrichment] repo={} — fetched and saved {} PRs", internalRepoId, count);
-                    setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
-                    updateCounts(internalRepoId, count.intValue(), (int) issueRepository.countByRepository_Id(internalRepoId));
+                    enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
+                    enrichmentPersistence.updateCounts(internalRepoId, count.intValue(), (int) issueRepository.countByRepository_Id(internalRepoId));
                 })
                 .onErrorResume(error -> {
                     String warning = "PR fetch failed: " + error.getMessage();
@@ -224,7 +199,7 @@ public class EnrichmentService {
                             internalRepoId, prCount.get(), issueCount.get(), pipelineWarnings.size());
 
                     // ── Status: LINKING ──────────────────────────────────────────────
-                    setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
+                    enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
                     log.info("PR and Issue ingestion complete. Starting commit linking for {}/{}",
                             owner, repo);
 
@@ -240,7 +215,7 @@ public class EnrichmentService {
                     int finalPrCount = (int) prRepository.countByRepository_Id(internalRepoId);
                     int finalIssueCount = (int) issueRepository
                             .countByRepository_Id(internalRepoId);
-                    updateCounts(internalRepoId, finalPrCount, finalIssueCount);
+                    enrichmentPersistence.updateCounts(internalRepoId, finalPrCount, finalIssueCount);
                 }))
                 .subscribeOn(Schedulers.boundedElastic())
                 .subscribe(
@@ -249,7 +224,7 @@ public class EnrichmentService {
                             log.error("Error in enrichment pipeline for {}/{}: {}", owner,
                                     repo, error.getMessage());
                             // ── Status: FAILED ───────────────────────────────────────────
-                            setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
+                            enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
                         },
                         () -> {
                             log.info("Enrichment pipeline completed successfully for {}/{}",
@@ -281,7 +256,7 @@ public class EnrichmentService {
         AtomicLong issueDeltaCount = new AtomicLong(0);
 
         // ── Status: FETCHING_PRS ──────────────────────────────────────────────
-        setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
+        enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_PRS);
 
         // ── Step 5a: Fetch delta PRs ──────────────────────────────────────────
         Mono<Integer> prDelta = gitHubApiClient.fetchPullRequestsSince(owner, repo, sinceZdt)
@@ -323,9 +298,9 @@ public class EnrichmentService {
                     log.info("[Enrichment] repo={} — delta PR upsert: {} PRs processed for {}/{}",
                             internalRepoId, count, owner, repo);
                     // ── Status: FETCHING_ISSUES ───────────────────────────────────────
-                    setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
+                    enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.FETCHING_ISSUES);
                     // Update running PR count so polling clients see live data
-                    updateCounts(internalRepoId,
+                    enrichmentPersistence.updateCounts(internalRepoId,
                             (int) prRepository.countByRepository_Id(internalRepoId),
                             (int) issueRepository.countByRepository_Id(internalRepoId));
                 })
@@ -382,7 +357,7 @@ public class EnrichmentService {
                             internalRepoId, prDeltaCount.get(), issueDeltaCount.get(), pipelineWarnings.size());
 
                     // ── Status: LINKING ──────────────────────────────────────────────
-                    setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
+                    enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.LINKING);
                     log.info("Delta PR/Issue save complete. Re-linking commits for {}/{}", owner,
                             repo);
 
@@ -398,7 +373,7 @@ public class EnrichmentService {
                     int finalPrCount = (int) prRepository.countByRepository_Id(internalRepoId);
                     int finalIssueCount = (int) issueRepository
                             .countByRepository_Id(internalRepoId);
-                    updateCounts(internalRepoId, finalPrCount, finalIssueCount);
+                    enrichmentPersistence.updateCounts(internalRepoId, finalPrCount, finalIssueCount);
                 }))
                 .subscribeOn(Schedulers.boundedElastic())
                 .subscribe(
@@ -407,7 +382,7 @@ public class EnrichmentService {
                             log.error("Error in delta enrichment pipeline for {}/{}: {}",
                                     owner, repo, error.getMessage());
                             // ── Status: FAILED ───────────────────────────────────────────
-                            setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
+                            enrichmentPersistence.setEnrichmentStatus(internalRepoId, EnrichmentStatus.FAILED);
                         },
                         () -> {
                             log.info("Delta enrichment pipeline completed successfully for {}/{}",

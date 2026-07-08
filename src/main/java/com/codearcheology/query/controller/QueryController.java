@@ -13,7 +13,7 @@ import reactor.core.publisher.Mono;
 
 /**
  * Thin HTTP endpoint for testing the B2.2 prompt assembly pipeline
- * in isolation — before Kafka (B2.3) and SSE (B2.5) are wired up.
+ * in isolation — before Kafka (B2.3) and SSE (B2.4) are wired up.
  *
  * <p>Usage:
  * <pre>
@@ -29,8 +29,10 @@ import reactor.core.publisher.Mono;
  *   }
  * </pre>
  *
- * <p>This controller will be superseded by the SSE controller in B2.5.
+ * @deprecated Superseded by {@link ChatController} (B2.4) for production use.
+ *             Retained for direct pipeline testing without Kafka/SSE.
  */
+@Deprecated
 @RestController
 @RequestMapping("/api/query")
 @Slf4j

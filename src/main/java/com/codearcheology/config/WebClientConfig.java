@@ -2,6 +2,7 @@ package com.codearcheology.config;
 
 import io.netty.handler.timeout.ReadTimeoutHandler;
 import io.netty.handler.timeout.WriteTimeoutHandler;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -15,6 +16,7 @@ import reactor.netty.resources.ConnectionProvider;
 import java.time.Duration;
 
 @Configuration
+@Slf4j
 public class WebClientConfig {
 
     @Value("${github.api.url:https://api.github.com}")
@@ -25,6 +27,15 @@ public class WebClientConfig {
 
     @Bean
     public WebClient githubWebClient() {
+        // Diagnostic: confirm the token value was injected from .env / env var
+        if (githubToken == null || githubToken.isBlank()) {
+            log.error("[WebClientConfig] GITHUB_API_TOKEN is EMPTY — all GitHub API calls will get 401. Check .env file or environment variables.");
+        } else {
+            String masked = githubToken.substring(0, Math.min(4, githubToken.length()))
+                    + "****"
+                    + githubToken.substring(Math.max(0, githubToken.length() - 4));
+            log.info("[WebClientConfig] GitHub token loaded successfully: {}", masked);
+        }
         // 1. Optimized Connection Pool for Parallel Processing
         ConnectionProvider provider = ConnectionProvider.builder("github-connection-pool")
                 .maxConnections(100)        // ✅ INCREASED: Supports parallel workers without socket waiting

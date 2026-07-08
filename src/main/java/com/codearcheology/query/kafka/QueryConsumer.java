@@ -45,6 +45,7 @@ public class QueryConsumer {
 
             QueryResponse qr = QueryResponse.builder()
                     .sessionId(request.getSessionId())
+                    .cacheKey(request.getCacheKey())
                     .response(answer)
                     .status("SUCCESS")
                     .timestamp(System.currentTimeMillis())

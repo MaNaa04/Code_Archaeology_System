@@ -33,4 +33,7 @@ public class QueryResponse {
 
     /** Epoch millis at response creation time. */
     private long timestamp;
+
+    /** Pre-computed Redis cache key, copied from QueryRequest by QueryConsumer. */
+    private String cacheKey;
 }

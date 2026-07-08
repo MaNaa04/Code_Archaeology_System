@@ -69,7 +69,7 @@ public class GroqApiClient {
 
         return groqWebClient
                 .post()
-                .uri("/")  // baseUrl already points to the full completions endpoint
+                .uri("")  // baseUrl already points to the full completions endpoint
                 .bodyValue(request)
                 .retrieve()
                 .onStatus(HttpStatusCode::is4xxClientError, response ->
