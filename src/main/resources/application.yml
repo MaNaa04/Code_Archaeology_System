@@ -2,6 +2,9 @@ spring:
   application:
     name: code-archaeology-system
 
+  config:
+    import: optional:file:.env[.properties]
+
   datasource:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:code_archaeology}
     username: ${DB_USERNAME:dev}
@@ -118,7 +121,7 @@ groq:
   api:
     key: ${GROQ_API_KEY}
     url: https://api.groq.com/openai/v1/chat/completions
-    model: llama3-70b-8192
+    model: llama-3.3-70b-versatile
 
 # --- Kafka ---
 spring.kafka:

@@ -105,7 +105,8 @@ public class RepositoryService {
 
         try {
 
-            // 🔥 Save clone path to database early for async tasks (URL-based path for cloud safety)
+            // 🔥 Save clone path to database early for async tasks (URL-based path for
+            // cloud safety)
             String clonePath = gitIngestionService.getStoragePath(repoUrl);
             repo.setClonePath(clonePath);
             repositoryRepository.save(repo);
@@ -115,7 +116,7 @@ public class RepositoryService {
 
             Runnable onCommitsIngested = () -> {
                 log.info("Commits ingested. Forking AST Parse and Enrichment workers in parallel.");
-                
+
                 // Module 2 Step 3: HEAD-First AST Parse
                 pipelineTasks.add(CompletableFuture.runAsync(() -> {
                     try (Git git = Git.open(Path.of(clonePath).toFile())) {
@@ -139,10 +140,12 @@ public class RepositoryService {
                 }
             };
 
-            // 🔥 3️⃣ Trigger ingestion (Diffs scan inside processRepository while AST and Enrichment run parallel)
+            // 🔥 3️⃣ Trigger ingestion (Diffs scan inside processRepository while AST and
+            // Enrichment run parallel)
             gitIngestionService.processRepository(repoUrl, repo.getId(), onCommitsIngested);
 
-            // Wait for both Enrichment and AST parsing branches to resolve before marking as fully matched
+            // Wait for both Enrichment and AST parsing branches to resolve before marking
+            // as fully matched
             CompletableFuture.allOf(pipelineTasks.toArray(new CompletableFuture[0])).join();
 
             // 🔥 4️⃣ Update commit count
@@ -156,13 +159,19 @@ public class RepositoryService {
                     ? totalCommits / durationSeconds
                     : totalCommits;
 
-            repo.setTotalCommits((int) totalCommits);
-            repo.setStatus("COMPLETED");
-            repo.setLastAnalyzedAt(LocalDateTime.now());
-            repo.setLastAccessedAt(LocalDateTime.now());
-            repo.setUpdatedAt(LocalDateTime.now());
+            // 🔥 Reload a FRESH entity before the final save. Enrichment runs in
+            // parallel and writes enrichment_status / pr_count / issue_count directly
+            // to the DB via @Modifying queries (bypassing the persistence context).
+            // The original `repo` object is stale (PENDING/0/0), so saving it would
+            // clobber the enrichment data. Reload fresh and update only commit stats.
+            Repository finalRepo = repositoryRepository.findById(repo.getId()).orElseThrow();
+            finalRepo.setTotalCommits((int) totalCommits);
+            finalRepo.setStatus("COMPLETED");
+            finalRepo.setLastAnalyzedAt(LocalDateTime.now());
+            finalRepo.setLastAccessedAt(LocalDateTime.now());
+            finalRepo.setUpdatedAt(LocalDateTime.now());
 
-            repositoryRepository.save(repo);
+            repositoryRepository.save(finalRepo);
 
             log.info("====================================");
             log.info("Analysis completed for {}", repoName);
@@ -170,14 +179,16 @@ public class RepositoryService {
             log.info("Time taken: {} seconds", String.format("%.2f", durationSeconds));
             log.info("Speed: {} commits/second", String.format("%.2f", commitsPerSecond));
             // Parallel enrichment triggered earlier via onCommitsIngested callback
-            
+
         } catch (Exception e) {
 
-            repo.setStatus("FAILED");
-            repo.setUpdatedAt(LocalDateTime.now());
-            repositoryRepository.save(repo);
+            // Reload fresh to avoid clobbering any enrichment data already persisted.
+            Repository failedRepo = repositoryRepository.findById(repo.getId()).orElse(repo);
+            failedRepo.setStatus("FAILED");
+            failedRepo.setUpdatedAt(LocalDateTime.now());
+            repositoryRepository.save(failedRepo);
 
-            log.error("Analysis failed for {}: {}", repoName, e.getMessage());
+            log.error("Analysis failed for {}: {}", repoName, e.getMessage(), e);
         }
     }
 
@@ -359,7 +370,8 @@ public class RepositoryService {
                 log.info("No previous metadata sync found for {}. Falling back to createdAt: {}", repoName, lastSync);
             }
 
-            // 🔥 Ensure clone path is saved (in case it wasn't set during initial ingestion)
+            // 🔥 Ensure clone path is saved (in case it wasn't set during initial
+            // ingestion)
             if (repo.getClonePath() == null || repo.getClonePath().isEmpty()) {
                 String clonePath = gitIngestionService.getStoragePath(repo.getUrl());
                 repo.setClonePath(clonePath);
@@ -410,17 +422,21 @@ public class RepositoryService {
                     ? totalCommits / durationSeconds
                     : totalCommits;
 
-            repo.setTotalCommits((int) totalCommits);
-            repo.setStatus("COMPLETED");
+            // 🔥 Reload a FRESH entity before the final save so the delta-enrichment
+            // columns (status / pr_count / issue_count) written in parallel are not
+            // clobbered by the stale `repo` object. Update only commit/sync stats.
+            Repository finalRepo = repositoryRepository.findById(repo.getId()).orElseThrow();
+            finalRepo.setTotalCommits((int) totalCommits);
+            finalRepo.setStatus("COMPLETED");
 
             // 🔥 Step 8: Update lastMetadataSync NOW (before the GitHub API call)
             // so the window for the NEXT refresh starts from this moment.
-            repo.setLastMetadataSync(LocalDateTime.now());
-            repo.setLastAnalyzedAt(LocalDateTime.now());
-            repo.setLastAccessedAt(LocalDateTime.now());
-            repo.setUpdatedAt(LocalDateTime.now());
+            finalRepo.setLastMetadataSync(LocalDateTime.now());
+            finalRepo.setLastAnalyzedAt(LocalDateTime.now());
+            finalRepo.setLastAccessedAt(LocalDateTime.now());
+            finalRepo.setUpdatedAt(LocalDateTime.now());
 
-            repositoryRepository.save(repo);
+            repositoryRepository.save(finalRepo);
 
             log.info("====================================");
             log.info("Refresh completed for {}", repoName);
@@ -430,12 +446,14 @@ public class RepositoryService {
             log.info("====================================");
 
             // Parallel delta enrichment triggered earlier via onCommitsIngested callback
-            
+
         } catch (Exception e) {
 
-            repo.setStatus("FAILED");
-            repo.setUpdatedAt(LocalDateTime.now());
-            repositoryRepository.save(repo);
+            // Reload fresh to avoid clobbering any enrichment data already persisted.
+            Repository failedRepo = repositoryRepository.findById(repo.getId()).orElse(repo);
+            failedRepo.setStatus("FAILED");
+            failedRepo.setUpdatedAt(LocalDateTime.now());
+            repositoryRepository.save(failedRepo);
 
             log.error("Refresh failed for repo {}: {}", repoName, e.getMessage());
         }
@@ -487,7 +505,8 @@ public class RepositoryService {
 
         // Average complexity
         Double avgComplexity = commitRepository.findAvgComplexityByRepositoryId(id);
-        if (avgComplexity == null) avgComplexity = 0.0;
+        if (avgComplexity == null)
+            avgComplexity = 0.0;
 
         // Storage size on disk
         String storageSize = "N/A";

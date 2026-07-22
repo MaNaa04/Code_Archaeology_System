@@ -1,0 +1,309 @@
+# Code Archaeology System — Full Capability Map
+## After DevA + DevB (B2.1, B2.2, B2.3, B2.4) Implementation
+
+---
+
+## What the System Can Now Do — End to End
+
+Starting from **absolute zero** (a raw Git URL), here is the complete journey the system can now perform:
+
+---
+
+## Stage 1 · Repository Onboarding
+
+**Trigger:** `POST /api/repositories/analyze` with a GitHub URL
+
+```
+GitHub URL
+    ↓
+RepositoryService  →  bare clone (JGit) to ~/.code-archaeology/repos-storage/
+    ↓
+GitIngestionService  →  multi-threaded diff extraction
+    ↓
+CommitBatchService + FileChangeBatchService  →  batch insert (500/batch) into PostgreSQL
+    ↓
+CommitClassificationService  →  labels every commit: FEATURE / BUGFIX / REFACTOR / DOCS / TEST / CHORE
+    ↓
+TreeSitterParserService  →  AST parse of HEAD files (Java, Python, JS, TS, Go, C/C++, C#, Ruby, PHP)
+                             →  function/method signatures + line numbers stored in function_entities
+    ↓
+Status: COMPLETED  (all commits, files, functions in DB)
+```
+
+**Large-repo adaptations built-in:**
+| Repo size | Mode | Strategy |
+|-----------|------|----------|
+| < 50 k commits | FULL | every commit |
+| 50 k – 300 k | SMART | 5× sampling |
+| > 300 k | ARCHITECTURE | merge commits only |
+
+---
+
+## Stage 2 · GitHub Enrichment (async, auto-triggered)
+
+```
+EnrichmentService
+    ↓
+GitHubApiClient (reactive WebClient + exponential-backoff rate-limit handling)
+    ↓
+Pull Requests + Issues fetched, stored in pull_requests / issues tables
+    ↓
+CommitLinkingService
+    ├── Merge commit detection  ("Merge pull request #N")
+    ├── Squash footer detection  ("feat: add X (#1234)")
+    └── Local JGit refs/pull/* pointer lookup
+    ↓
+commit_pull_requests + commit_issues tables populated
+```
+
+Every commit now knows **which PR** and **which issue** it belongs to.
+
+---
+
+## Stage 3 · Analytics Layer (always available after Stage 1)
+
+| Endpoint | What it returns |
+|----------|----------------|
+| `GET /api/repositories` | All tracked repositories |
+| `GET /api/repositories/{id}` | Status + metadata |
+| `GET /api/analysis/repo/{id}/hotspots` | Top churn files (sum of lines added+deleted) |
+| `GET /api/analysis/repo/{id}/contributors` | Top contributors by commit count |
+| `GET /api/analysis/repo/{id}/timeline` | Monthly commit activity |
+| `GET /api/analysis/repo/{id}/commit-types` | Breakdown by FEATURE/BUGFIX/etc. |
+| `GET /api/analysis/repo/{id}/health` | Disk usage, commit/file counts, complexity score |
+
+---
+
+## Stage 4 · Intelligent Context Search (DevA's core output)
+
+**Trigger:** `POST /api/context/{repoId}/build` with a `ContextQuery`
+
+```
+ContextQuery { keywords, filePaths, searchStrings, dateRange, directoryBounds }
+    ↓
+ContextBuilderService — 3 parallel search futures:
+    ├── CommitFtsSearchService     →  PostgreSQL tsvector ts_rank full-text search
+    ├── CommitPathSearchService    →  file path substring matching
+    └── JGitPickaxeService         →  git log -S (code content search in bare repo)
+              ↑ Early-exit: if Postgres results are high-confidence, Pickaxe is cancelled
+    ↓
+ContextScoringService.scoreAndCut()
+    →  score = lexical_score + impact(churn) + traceability_boost + recency_multiplier
+    →  top-N commits selected
+    ↓
+JIT enrichment (parallel stream per top commit):
+    ├── OnDemandDiffService    →  actual diff text for the commit
+    ├── JitFetcherService      →  file content at that commit
+    └── UniversalAstParser     →  function snippets (TreeSitter) from changed files
+    ↓
+ContextResult {
+    commits, pullRequests,
+    totalCandidatesScanned,
+    enrichedCommits [ ScoredCommit + FileDiff[] + FunctionSnippet[] ]
+}
+```
+
+---
+
+## Stage 5 · Natural Language AI Q&A — NEW (DevB B2.1 + B2.4)
+
+**Trigger:** `POST /api/query` (QueryController) with a natural language question + repoId
+
+```
+User: "Why is AuthService so complex? When did it get worse?"
+    ↓
+QueryController  →  QueryRequest { question, repositoryId }
+    ↓
+PromptAssemblyService (B2.4 — Natural Language Query Engine)
+    ├── Keyword extraction from question
+    ├── Calls ContextBuilderService  →  gets enriched commit evidence
+    ├── CommitService.getHotspots(repoId)  →  top churn files (B2.8 integration)
+    ├── Fetches recent commits + repo metadata from PostgreSQL
+    └── Assembles final prompt:
+            Repository: <name>
+            Recent Commits: ...
+            Hotspot Files: ...
+            Relevant Evidence: ...
+            User Question: ...
+    ↓
+GroqApiClient (B2.1)
+    →  POST https://api.groq.com/openai/v1/chat/completions
+    →  Model: llama3-70b-8192
+    ↓
+AI Response text
+```
+
+---
+
+## Stage 6 · Async Kafka Pipeline — NEW (DevB B2.2)
+
+The same Q&A flow above, but **non-blocking and decoupled**:
+
+```
+POST /api/chat/stream  (ChatController — SSE entry point)
+    ↓
+QueryProducer  →  Kafka topic: query.requests  { requestId, question, repoId }
+    ↓
+QueryConsumer  (picks up from Kafka)
+    →  PromptAssemblyService  →  GroqApiClient
+    ↓
+ResponseProducer  →  Kafka topic: query.responses  { requestId, responseText }
+    ↓
+ResponseConsumer  (picks up response, routes by requestId to waiting SSE session)
+```
+
+**Benefit:** The HTTP thread is released immediately. Multiple queries can be in-flight simultaneously. The AI processing happens in a dedicated worker loop.
+
+---
+
+## Stage 7 · Real-Time SSE Streaming — NEW (DevB B2.3)
+
+```
+Frontend (browser / client)
+    ↓
+GET /api/chat/stream/{sessionId}   OR   POST /api/chat/stream
+    ↓
+ChatController (Spring WebFlux)
+    →  Flux<ServerSentEvent<String>>
+    ↓
+QuerySessionManager  →  maps sessionId → reactive sink
+    ↓
+As Kafka query.responses arrive, tokens are pushed:
+    data: Analyzing repository...
+    data: Checking hotspots...
+    data: Found potential bottlenecks in AuthService...
+    data: [DONE]
+    ↓
+Frontend receives tokens progressively — no waiting for full response
+```
+
+---
+
+## Stage 8 · Redis Caching (B2.7 — already wired in RedisConfig)
+
+```
+Incoming query question
+    ↓
+HashUtil.sha256(question + repoId)
+    ↓
+Redis lookup: key = query:{sha256}
+    ↓
+Cache HIT?  →  return immediately (sub-millisecond)
+
+Cache MISS?
+    ↓
+Full Kafka → AI pipeline (Stages 5-7)
+    ↓
+Store result in Redis  TTL = 30 days
+```
+
+| Cache | Key | TTL |
+|-------|-----|-----|
+| Query responses | `query:{sha256}` | 30 days |
+| Hotspot data | `hotspots:{repoId}` | 6 hours |
+
+---
+
+## Complete System Architecture — One View
+
+```
+┌─────────────────────────────────────────────────────┐
+│                    FRONTEND / CLIENT                │
+│          Browser  /  API Consumer  /  AI Agent      │
+└───────────────────────┬─────────────────────────────┘
+                        │ HTTP / SSE
+┌───────────────────────▼─────────────────────────────┐
+│                  SPRING BOOT APPLICATION             │
+│                                                     │
+│  ┌─────────────────────────────────────────────┐   │
+│  │             CONTROLLER LAYER                 │   │
+│  │  RepositoryController  /  AnalysisController │   │
+│  │  ContextController  /  CommitController      │   │
+│  │  QueryController  /  ChatController (SSE)    │   │
+│  └────────────────┬────────────────────────────┘   │
+│                   │                                  │
+│  ┌────────────────▼────────────────────────────┐   │
+│  │             SERVICE LAYER                    │   │
+│  │  RepositoryService  →  GitIngestionService   │   │
+│  │  EnrichmentService  →  GitHubApiClient       │   │
+│  │  CommitClassificationService                 │   │
+│  │  TreeSitterParserService (AST)               │   │
+│  │  ContextBuilderService (3-parallel search)   │   │
+│  │  PromptAssemblyService (NL Query Engine)     │   │  ← B2.4
+│  │  GroqApiClient                               │   │  ← B2.1
+│  └────────────────┬────────────────────────────┘   │
+│                   │                                  │
+│  ┌────────────────▼────────────────────────────┐   │
+│  │          KAFKA MESSAGING LAYER               │   │  ← B2.2
+│  │  QueryProducer → [query.requests]            │   │
+│  │  QueryConsumer → AI Worker                   │   │
+│  │  ResponseProducer → [query.responses]        │   │
+│  │  ResponseConsumer → SSE Push                 │   │
+│  └────────────────┬────────────────────────────┘   │
+│                   │                                  │
+│  ┌────────────────▼────────────────────────────┐   │
+│  │          INFRASTRUCTURE LAYER                │   │
+│  │  PostgreSQL (JPA + Flyway V1–V12)           │   │
+│  │  Redis (Query cache 30d / Hotspot 6h)       │   │
+│  │  Bare Git repos on disk (JGit)              │   │
+│  │  Groq API (llama3-70b-8192)                 │   │
+│  └─────────────────────────────────────────────┘   │
+└─────────────────────────────────────────────────────┘
+```
+
+---
+
+## Capability Matrix — Before vs After
+
+| Capability | DevA only | + DevB B2.1–B2.4 |
+|------------|-----------|-------------------|
+| Clone & ingest repo | ✅ | ✅ |
+| Store commits, diffs, files | ✅ | ✅ |
+| AST function extraction | ✅ | ✅ |
+| GitHub PR/Issue enrichment | ✅ | ✅ |
+| Commit classification | ✅ | ✅ |
+| Hotspot / analytics endpoints | ✅ | ✅ |
+| Context search (FTS + Path + Pickaxe) | ✅ | ✅ |
+| **Natural language questions** | ❌ | ✅ B2.4 |
+| **Groq AI responses** | ❌ | ✅ B2.1 |
+| **Async Kafka processing** | ❌ | ✅ B2.2 |
+| **Real-time SSE token streaming** | ❌ | ✅ B2.3 |
+| **Redis query result caching** | partial (RedisConfig only) | ✅ wired end-to-end |
+
+---
+
+## Key Packages Added by DevB
+
+```
+com.codearcheology.query/
+├── client/
+│   └── GroqApiClient.java              ← B2.1: sends prompts to Groq llama3-70b
+├── controller/
+│   ├── QueryController.java            ← sync query endpoint
+│   └── ChatController.java             ← B2.3: SSE streaming endpoint
+├── dto/
+│   ├── GroqRequest / GroqResponse      ← B2.1 DTOs
+│   ├── Message / Choice                ← B2.1 DTOs
+│   ├── QueryRequest / QueryResponse    ← B2.4 DTOs
+├── kafka/
+│   ├── QueryProducer.java              ← B2.2: publishes to query.requests
+│   ├── QueryConsumer.java              ← B2.2: consumes, triggers AI
+│   ├── ResponseProducer.java           ← B2.2: publishes to query.responses
+│   └── ResponseConsumer.java           ← B2.2: streams back via SSE
+├── manager/
+│   └── QuerySessionManager.java        ← B2.3: sessionId → reactive sink mapping
+├── service/
+│   ├── PromptAssemblyService.java      ← B2.4: interface
+│   └── PromptAssemblyServiceImpl.java  ← B2.4: NL query engine + context builder + hotspot
+└── util/
+    └── HashUtil.java                   ← SHA-256 for Redis cache keys
+
+com.codearcheology.config/
+├── GroqConfig.java                     ← B2.1: Groq WebClient bean
+└── KafkaConfig.java                    ← B2.2: topic definitions (query.requests, query.responses)
+```
+
+---
+
+> [!IMPORTANT]
+> **Still pending from DevB's plan:** B2.7 (Redis cache wired end-to-end into the query flow) and B2.8 (Hotspot cache via Redis). The `RedisConfig.java` exists but the actual cache-check-before-Groq and cache-store-after-Groq logic needs verification in `PromptAssemblyServiceImpl`.
